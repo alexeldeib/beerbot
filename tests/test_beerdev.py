@@ -287,3 +287,80 @@ def test_the_image_ships_every_doc_beerdev_can_read():
     copied = " ".join(re.findall(r"^COPY --chown=\S+ (.+?) \./", dockerfile, re.M)).split()
     for doc in beerdev.DOCS:
         assert doc in copied or f"{doc.split('/')[0]}/" in copied, doc
+
+
+def answering(*turns):
+    """A Beerius client whose model takes these turns: a list of (tool, args) calls, or text."""
+    from google import genai
+    from google.genai import types
+
+    responses = []
+    for n, turn in enumerate(turns):
+        parts = (
+            [types.Part(text=turn)]
+            if isinstance(turn, str)
+            else [
+                types.Part(function_call=types.FunctionCall(name=name, args=args, id=f"c{n}-{i}"))
+                for i, (name, args) in enumerate(turn)
+            ]
+        )
+        content = types.Content(role="model", parts=parts)
+        responses.append(
+            types.GenerateContentResponse(
+                candidates=[types.Candidate(content=content, finish_reason="STOP")]
+            )
+        )
+    agent = BeerAgent()
+    agent.client = genai.Client(api_key="synthetic")
+    agent.client.aio.models.generate_content = AsyncMock(side_effect=responses)
+    return agent
+
+
+QUEUED = "💡 Queued: Track naps (https://github.com/alexeldeib/beerbot/issues/{}). I'll post when it ships."
+
+
+async def test_a_filed_request_keeps_its_confirmation(monkeypatch):
+    github(monkeypatch, ISSUES, [])
+    monkeypatch.setattr(beerdev, "dispatch", lambda workflow, every: None)
+    agent = answering(
+        [("file_request", {"kind": "feature", "title": "Track naps", "details": "Log naps."})],
+        [("reply", {"message": QUEUED.format(77)})],
+    )
+    assert await beerdev.process(msg("beerdev track naps", id="m9"), agent) == QUEUED.format(77)
+
+
+async def test_a_claim_no_tool_backed_is_corrected(monkeypatch):
+    # Out of steps, the model once confirmed a request it never filed, with a guessed link.
+    github(monkeypatch, ISSUES, [])
+    agent = answering([("reply", {"message": QUEUED.format(59)})])
+    assert await beerdev.process(msg("beerdev track naps", id="m9"), agent) == beerdev.UNFILED
+    agent = answering([("reply", {"message": "I have queued that for you."})])
+    assert await beerdev.process(msg("beerdev track naps", id="m9"), agent) == beerdev.UNFILED
+    # Answers that mention the queue, or cite what request_queue returned, stand.
+    agent = answering(
+        [("request_queue", {})],
+        [("reply", {"message": "Already queued: https://github.com/alexeldeib/beerbot/issues/31"})],
+    )
+    reply = await beerdev.process(msg("beerdev is naps queued?", id="m9"), agent)
+    assert reply.endswith("/issues/31")
+    agent = answering([("reply", {"message": "Nothing is queued right now."})])
+    assert await beerdev.process(msg("beerdev what's queued?", id="m9"), agent) == (
+        "Nothing is queued right now."
+    )
+
+
+async def test_running_out_of_steps_never_confirms_an_unfiled_request(monkeypatch):
+    # The incident: every round went to reading docs, and the forced last turn "confirmed" it.
+    from src.beerbot import model_runtime
+
+    github(monkeypatch, ISSUES, [])
+    reads = [
+        [("read_doc", {"path": "README.md"})] for _ in range(beerdev.settings.agent_max_tool_calls)
+    ]
+    agent = answering(*reads, [("reply", {"message": QUEUED.format(59)})])
+    assert await beerdev.process(msg("beerdev stop the weekly post", id="m9"), agent) == (
+        beerdev.UNFILED
+    )
+    last = agent.client.aio.models.generate_content.call_args.kwargs["contents"][-1]
+    assert "nothing more will run" in last.parts[-1].text  # The last turn is told so.
+    assert "didn't get to do" in model_runtime.FINAL_TURN_NOTE
