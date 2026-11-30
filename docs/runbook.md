@@ -9,9 +9,9 @@ something looks wrong. Commands assume `gh` and `fly` are logged in as the owner
 |---|---|---|
 | **Beerius** (GroupMe bot `beerius`, group `beerbot` 112172155) | Fly app `beerbot-groupme` | Receives every message at `/callback?token=…`, logs drinks, answers questions |
 | **beerdev** (bot `beerdev`) | The same Fly app and process as Beerius | A peer bot. The router gives it messages that start with "beerdev" and replies to its posts; Beerius never sees those. It answers from live status, the request queue, deploys, and the docs, files requests, and steers them (owner only). It replies as the beerdev bot |
-| **beerdev digest** | GitHub Actions `beerdev.yml`, Mondays | Posts the week's history line: shipped, declined, waiting on a human |
-| **beerdev build** | GitHub Actions `beerdev-build.yml`, started by chat asks, the weekly lead, ops tickets, and the previous build | Claude Code implements the next `beerdev` issue (incidents first) and tests it; an independent reviewer approves anything beyond routine app code; then it merges, deploys, updates `CHANGELOG.md`, and tells the chat |
-| **beerdev lead** | GitHub Actions `beerdev-lead.yml`, Mondays | Read-only review of code, incidents, and backlog; proposes up to three improvements |
+| **beerdev digest** | GitHub Actions `beerdev.yml`, by hand only (the Monday post is off) | Posts the week's history line: shipped, declined, waiting on a human |
+| **beerdev build** | GitHub Actions `beerdev-build.yml`, started by chat asks, ops tickets, the lead (by hand), and the previous build | Claude Code implements the next `beerdev` issue (incidents first) and tests it; an independent reviewer approves anything beyond routine app code; then it merges, deploys, updates `CHANGELOG.md`, and tells the chat |
+| **beerdev lead** | GitHub Actions `beerdev-lead.yml`, by hand only (the weekly run is off) | Read-only review of code, incidents, and backlog; proposes up to three improvements |
 | **CI** | GitHub Actions `ci.yml`, on push to `main` or dispatch | Tests, then blue-green deploy to Fly, then verifies health, version, and DB |
 | **ops** (the SRE) | GitHub Actions `ops.yml`: every 5 minutes, after CI on `main`, and when the app reports a failure | Watches symptoms from outside Fly, applies one safe fix (rolling back a fresh deploy), pages the owner in the private "beerbot alerts" GroupMe group, and opens tickets for beerdev (the SWE). See "Incidents". Never posts in the main chat |
 | **Database** | Neon PostgreSQL | All durable state; sleeps when idle (see `idle-compute.md`) |
@@ -68,7 +68,7 @@ beerdev's `implement` job.
 | Fly app (Beerius and beerdev) | Webhooks, database, model, this repo's issues and runs | Database, both bots' posts, beerdev's issues and labels, workflow starts | `DATABASE_URL`, `GEMINI_API_KEY`, `GROUPME_WEBHOOK_SECRET`, `ADMIN_TOKEN`, `OPS_TOKEN` (to check it), `SMTP_*`, `BEERDEV_BOT_ID`, `BEERDEV_GITHUB_TOKEN` (Issues and Actions, this repo). Chat text reaches only each agent's own tools |
 | CI `test` | Repository | Nothing | `GITHUB_TOKEN` (contents: read) |
 | CI `deploy` | Repository | The Fly app | `FLY_API_TOKEN` (deploy token scoped to the app) |
-| beerdev digest | Issues | beerdev's Monday post | `BEERDEV_BOT_ID`, read-only `GITHUB_TOKEN` |
+| beerdev digest | Issues | beerdev's history post, when run by hand | `BEERDEV_BOT_ID`, read-only `GITHUB_TOKEN` |
 | beerdev `implement` (agent code) | Repository, its issue, PyPI (`uv add`) | A patch artifact only (refused if it holds anything credential-like) | `CLAUDE_CODE_OAUTH_TOKEN` (the agent's process only: its commands run sandboxed, with no credentials, no network but PyPI, and no view of other processes), `GEMINI_API_KEY` (live e2e, after the agent finishes); read-only `GITHUB_TOKEN`, used before the agent starts |
 | beerdev `review` (agent) | The patch as data, GitHub's copy of the issue, the unchanged repository | A verdict only | `CLAUDE_CODE_OAUTH_TOKEN`, read-only `GITHUB_TOKEN`; runs nothing the implement agent wrote |
 | beerdev `ship` | GitHub's copy of the issue, the patch, the verdict | Branch, PR, merge (or a held PR), CI start, beerdev's chat post | `BEERDEV_SHIP_TOKEN` (pushes, PRs, merges), `GITHUB_TOKEN` (issues write; actions and contents read), `BEERDEV_BOT_ID` |
@@ -208,7 +208,7 @@ status, so checks never wake the database:
   class that recurs within 7 days of closing reopens its issue in the inbox: the fix didn't hold.
   Ops reads the database only when the app reports a failure, or once a day, so Neon can sleep.
 - **Inbox:** https://github.com/alexeldeib/beerbot/issues?q=is%3Aopen+label%3Ainbox lists everything
-  waiting on the owner: infra asks with their human setup, the weekly lead's `proposal`s,
+  waiting on the owner: infra asks with their human setup, the lead's `proposal`s,
   incidents beerdev couldn't fix in code, changes the reviewer held (each links its open PR), and
   stuck replies. Everything else runs without you.
 - **Asking:** anyone can ask in the chat ("beerdev what's queued?", "beerdev how does the zyn
@@ -228,8 +228,9 @@ status, so checks never wake the database:
   new build. From a terminal, veto with `gh issue close <n> --reason "not planned"`, or approve
   with `gh issue edit <n> --add-label beerdev --remove-label inbox` and then
   `gh workflow run beerdev-build.yml`.
-- **History:** `CHANGELOG.md` gets one line per shipped issue. Mondays at 9am Eastern, beerdev posts
-  a digest (shipped, declined, waiting on a human), and skips quiet weeks.
+- **History:** `CHANGELOG.md` gets one line per shipped issue. The Monday digest and the weekly
+  lead are off (2026-11-30); run either by hand with `gh workflow run beerdev.yml` or
+  `gh workflow run beerdev-lead.yml`.
 
 ## Spend
 

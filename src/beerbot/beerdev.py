@@ -72,7 +72,7 @@ What you do:
   announce when shipped; or something only a person can set up, like credentials, accounts, or
   payments (infra), which waits for the owner. A question is never a request: answer it. File a
   request right away, without reading code or docs first: the build reads them. Changes to your
-  own pipeline (your build, your weekly lead, your prompts) are the owner's: file them as infra.
+  own pipeline (your build, your lead, your digest, your prompts) are the owner's: file them as infra.
 - Veto or approve requests with steer, for the owner only.
 
 Reply exactly once with reply: plain text, at most three short sentences, no markdown. After filing,
@@ -308,7 +308,7 @@ def create_tools(ctx: Context) -> list:
         legend = (
             "Labels: beerdev = queued to build (incidents first, then oldest first); inbox = "
             "waiting on the owner, including held changes and ops' tickets for a person; "
-            "beerdev-failed = its build failed; proposal = the weekly "
+            "beerdev-failed = its build failed; proposal = the lead's "
             "lead's idea. Closed as completed = shipped; as not_planned = declined or vetoed."
         )
         return {"legend": legend, "requests": rows}

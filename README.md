@@ -198,7 +198,6 @@ request queue, recent errors, deploys, and costs, and it turns asks into shipped
 | 👀 Needs the owner's review: … | Held for the owner as an open PR |
 | 🤷 Skipping: … | beerdev declined it, with the reason |
 | 🚫 Vetoed: … | The owner stopped it, or it is being removed |
-| 📜 beerdev this week | Monday digest: shipped, declined, and waiting on a human |
 
 1. **Talk to beerdev:** start a message with "beerdev", or reply to one of beerdev's posts.
    Everything else goes to Beerius, which never sees beerdev's messages. beerdev answers from
@@ -211,7 +210,7 @@ request queue, recent errors, deploys, and costs, and it turns asks into shipped
    an independent reviewer's approval, or they wait for the owner as an open PR. Dependency
    changes always wait for the owner. Ship refuses changes to beerdev's kernel, merges, deploys
    through CI, appends `CHANGELOG.md`, and tells the chat.
-3. **Lead** (`beerdev-lead.yml`, Mondays) proposes up to three improvements. Kernel changes, new
+3. **Lead** (`beerdev-lead.yml`, by hand only) proposes up to three improvements. Kernel changes, new
    secrets or paid services, data deletion, and product calls wait in the inbox as a `proposal`.
 4. **ops** (`ops.yml`) is the SRE: every 5 minutes it checks what users would feel, rolls back a
    deploy that broke production, pages the owner in a private GroupMe group, and files tickets

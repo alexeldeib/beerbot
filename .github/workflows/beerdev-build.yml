@@ -1,7 +1,7 @@
 name: beerdev build
 
 # Builds the oldest open `beerdev` issue, incidents first. Started by the app (chat requests and
-# the owner's approvals and vetoes), the weekly lead, ops' tickets, and the build before it.
+# the owner's approvals and vetoes), the lead when run by hand, ops' tickets, and the build before it.
 # - pick: the issue. If it has an open PR (held, then approved by the owner), that PR ships as it
 #   is, without implement or review.
 # - implement: Claude Code makes the change and every test runs (tests/test_policy.py included),
