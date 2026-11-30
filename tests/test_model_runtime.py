@@ -235,7 +235,7 @@ async def test_forced_reply_reaches_both_providers():
     forced = client.aio.models.generate_content.call_args.kwargs["config"].tool_config
     assert forced.function_calling_config.mode == "ANY"
     assert forced.function_calling_config.allowed_function_names == ["count_drinks"]
-    assert "Out of lookups" in google.contents[-1].parts[-1].text
+    assert "nothing more will run" in google.contents[-1].parts[-1].text
     assert google.contents[-1].role == "user" and len(google.contents) == 1
 
     requests = []
@@ -253,7 +253,7 @@ async def test_forced_reply_reaches_both_providers():
             only="count_drinks"
         )
     assert requests[0]["tool_choice"] == {"type": "function", "function": {"name": "count_drinks"}}
-    assert "Out of lookups" in requests[0]["messages"][-1]["content"]
+    assert "nothing more will run" in requests[0]["messages"][-1]["content"]
 
 
 def test_video_is_explicit_opt_in():

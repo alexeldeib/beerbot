@@ -5,6 +5,7 @@ beerdev runs these before shipping; add one scenario per chat feature.
 """
 
 import json
+import re
 import time
 import os
 
@@ -214,3 +215,32 @@ async def test_common_word_names_do_not_credit_the_member(chat, pg):
         JOIN users u ON u.id = b.user_id GROUP BY 1"""
     )
     assert {tuple(r) for r in rows} == {("will", 1), ("mark", 1), ("alice", 1)}
+
+
+async def test_beerdev_files_an_owner_ask_about_itself_or_says_it_did_not(chat, pg, monkeypatch):
+    # The owner asked beerdev to stop its weekly updates; out of steps after reading docs, it
+    # "confirmed" with a guessed link to an unrelated PR and filed nothing.
+    from src.beerbot.agent import settings
+
+    monkeypatch.setattr(settings, "owner_user_id", "boss")
+    writes = []
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(200, json=[])
+        writes.append((request.method, request.url.path))
+        return httpx.Response(201, json={"number": 77})
+
+    monkeypatch.setattr(settings, "github_token", "t")
+    monkeypatch.setattr(beerdev, "dispatch", lambda workflow, every: True)
+    monkeypatch.setattr(
+        beerdev,
+        "_github",
+        lambda: httpx.AsyncClient(
+            base_url="https://api.github.com", transport=httpx.MockTransport(respond)
+        ),
+    )
+    reply = await chat("Beerdev stop shipping weekly updates for yourself", sender="boss")
+    assert ("POST", "/repos/alexeldeib/beerbot/issues") in writes  # Filed, not just claimed.
+    links = set(re.findall(r"/(?:issues|pull)/(\d+)", reply or ""))
+    assert links <= {"77"}, reply  # Only the link file_request returned.

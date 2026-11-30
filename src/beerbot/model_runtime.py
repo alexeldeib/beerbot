@@ -23,8 +23,9 @@ class ToolBudgetExceeded(RuntimeError):
 
 # Sent with the forced last turn; without it, models answer the force with an empty call.
 FINAL_TURN_NOTE = (
-    "Out of lookups. Call {tool} now with your best answer from the results so far, "
-    "and say briefly if something could not be determined."
+    "Out of tool calls: nothing more will run. Call {tool} now with your best answer from the "
+    "results so far. Claim only what those results show: say plainly what you didn't get to do "
+    "or couldn't determine (a lookup, a drink you didn't log, a request you didn't file)."
 )
 
 
