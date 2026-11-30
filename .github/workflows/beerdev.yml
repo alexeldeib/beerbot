@@ -1,13 +1,11 @@
 name: beerdev digest
 
-# Mondays, beerdev posts one line of history in the chat: what shipped, what was declined or
+# When run by hand (gh workflow run beerdev.yml), beerdev posts one line of history in the chat: what shipped, what was declined or
 # vetoed, and how much waits on a human. Quiet weeks post nothing. Asks and answers happen in the
 # app (src/beerbot/beerdev.py); builds in beerdev-build.yml.
 
 on:
-  schedule:
-    - cron: "0 14 * * 1" # Mondays, 9am Eastern
-  workflow_dispatch:
+  workflow_dispatch: # By hand only: the owner turned off the Monday post on 2026-11-30.
 
 permissions: {}
 

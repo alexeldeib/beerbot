@@ -1,14 +1,12 @@
 name: beerdev lead
 
-# Weekly planning: Claude Code reviews the code, incidents, and backlog with read-only access and
+# Planning, by hand only (gh workflow run beerdev-lead.yml): Claude Code reviews the code, incidents, and backlog with read-only access and
 # proposes up to three improvements. beerdev builds the safe ones without review; anything that
 # needs a person (dependencies, infrastructure, costs, product calls) waits in the inbox labeled
 # `proposal` until the owner approves it.
 
 on:
-  schedule:
-    - cron: "0 13 * * 1" # Mondays, an hour before the digest
-  workflow_dispatch:
+  workflow_dispatch: # By hand only: the owner turned off the weekly run on 2026-11-30.
 
 permissions: {}
 
