@@ -238,6 +238,22 @@ def _name_words(text: str) -> list[str]:
     return re.findall(r"[^\W_]+", text.casefold())
 
 
+_NAME_CUES = {"for", "and", "to"}
+
+
+def _first_name_signalled(text: str, first: str) -> bool:
+    """A first name counts when capitalized, first in the message, or after for/and/to."""
+    previous: str | None = None
+    for match in re.finditer(r"[^\W_]+", text):
+        word = match.group()
+        if word.casefold() == first and (
+            previous is None or previous in _NAME_CUES or word[0].isupper()
+        ):
+            return True
+        previous = word.casefold()
+    return False
+
+
 def resolve_named_users(
     text: str | None,
     members: list[tuple[str, str]],
@@ -245,7 +261,9 @@ def resolve_named_users(
 ) -> list[tuple[str, str]]:
     """Group members the text names without an @tag, only when the name is unambiguous.
 
-    A member matches on their full name or on a first name (3+ letters) no other member shares.
+    A member matches on their full name or on a first name (3+ letters) no other member shares;
+    a first name alone needs a signal (capitalized, message start, or after for/and/to) so common
+    words like "will" or "mark" are not mistaken for people.
     Anyone in `exclude_ids` (the sender, explicit mentions) is skipped. Returns (user_id, name).
     """
     if not text:
@@ -265,7 +283,9 @@ def resolve_named_users(
             continue
         full = f" {' '.join(tokens)} "
         first_ok = len(tokens[0]) >= 3 and first_names[tokens[0]] == {uid}
-        if (len(tokens) > 1 and full in padded) or (first_ok and f" {tokens[0]} " in padded):
+        if (len(tokens) > 1 and full in padded) or (
+            first_ok and f" {tokens[0]} " in padded and _first_name_signalled(text, tokens[0])
+        ):
             result.append((uid, name))
     return result
 
