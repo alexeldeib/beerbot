@@ -203,3 +203,14 @@ async def test_names_in_text_log_for_the_named_member_without_an_at_tag(chat, pg
         JOIN users u ON u.id = b.user_id GROUP BY 1"""
     )
     assert {tuple(r) for r in rows} == {("jerry", 3), ("bob", 1)}
+
+
+async def test_common_word_names_do_not_credit_the_member(chat, pg):
+    await chat("+1 beer", sender="will")
+    await chat("+1 beer", sender="mark")
+    await chat("I will have a beer, mark it down", sender="alice")
+    rows = await pg.fetch(
+        """SELECT u.groupme_user_id, SUM(b.quantity) FROM beers b
+        JOIN users u ON u.id = b.user_id GROUP BY 1"""
+    )
+    assert {tuple(r) for r in rows} == {("will", 1), ("mark", 1), ("alice", 1)}

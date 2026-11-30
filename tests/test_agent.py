@@ -479,6 +479,18 @@ class TestResolveNamedUsers:
         assert resolve_named_users("jerrys beer", self.MEMBERS, set()) == []
         assert resolve_named_users(None, self.MEMBERS, set()) == []
 
+    def test_common_word_first_names_need_a_signal(self):
+        from src.beerbot.agent import resolve_named_users
+
+        members = [("u1", "Will Smith"), ("u2", "Mark Jones")]
+        assert resolve_named_users("I will have a beer, mark it down", members, set()) == []
+        assert resolve_named_users("Will had two IPAs", members, set()) == [("u1", "Will Smith")]
+        assert resolve_named_users("log one for mark", members, set()) == [("u2", "Mark Jones")]
+        assert resolve_named_users("I had one, Mark too", members, set()) == [("u2", "Mark Jones")]
+        assert resolve_named_users("had a beer, will smith", members, set()) == [
+            ("u1", "Will Smith")
+        ]
+
     def test_context_lists_named_users(self):
         context = BeerAgent()._build_context_lines(
             _make_message(text="beer for jerry"), [], None, None, [("u1", "Jerry Smith")]
