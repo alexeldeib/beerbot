@@ -93,18 +93,38 @@ def create_tools(ctx: ToolContext) -> list[Callable]:
     # === WRITE TOOLS ===
 
     async def log_drinks(
-        count: int, drink_type: str, target_user_ids: list[str] | None = None
+        count: int,
+        drink_type: str,
+        target_user_ids: list[str] | None = None,
+        occurred_at: str | None = None,
     ) -> dict:
-        """Log drinks for one or more users. Use when someone is drinking now.
+        """Log drinks for one or more users. Use when someone is drinking now, or reports
+        their own drinks from the past (set occurred_at).
 
         Args:
             count: Number of drinks to log, between 1 and 20.
             drink_type: Type of drink: beer, wine, cocktail, or claw.
             target_user_ids: User IDs to log for. Defaults to the message sender.
                 When specified, logs ONLY for those users (not the sender unless included).
+            occurred_at: Optional ISO date or datetime when the drinks were had, for a
+                retroactive entry ("had 2 beers last night"). Omit for drinks happening now.
+                Never in the future; non-owners may go back up to 30 days.
         """
         count = max(1, min(100 if ctx.is_owner else 20, count))
         dt = DrinkType.from_string(drink_type)
+        logged_at = ctx.sent_at
+        if occurred_at:
+            try:
+                parsed = datetime.fromisoformat(occurred_at.strip().replace("Z", "+00:00"))
+            except ValueError:
+                return {"error": "occurred_at must be an ISO date or datetime", "results": []}
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=EASTERN)
+            if parsed > ctx.sent_at:
+                return {"error": "occurred_at cannot be in the future", "results": []}
+            if not ctx.is_owner and parsed < ctx.sent_at - timedelta(days=30):
+                return {"error": "occurred_at is more than 30 days back", "results": []}
+            logged_at = parsed
 
         # Determine who to log for
         if target_user_ids:
@@ -130,7 +150,7 @@ def create_tools(ctx: ToolContext) -> list[Callable]:
                 message_id=ctx.message_id,
                 split_the_g=0,
                 drink_type=dt,
-                logged_at=ctx.sent_at,
+                logged_at=logged_at,
             )
             if beer is None:
                 results.append({"user": user.name, "status": "duplicate"})

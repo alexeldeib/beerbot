@@ -111,6 +111,12 @@ async def test_owner_commands_override_house_rules(chat, pg, monkeypatch):
     assert sum(totals.values()) == 25 and set(totals) == {"beer", "cocktail"}
 
 
+async def test_logs_a_past_drink_on_the_day_it_happened(chat, pg):
+    assert await chat("forgot to log it, I had 2 beers last night")
+    assert await pg.fetchval("SELECT SUM(quantity) FROM beers WHERE drink_type='beer'") == 2
+    assert await pg.fetchval("SELECT max(logged_at) < now() - interval '2 hours' FROM beers")
+
+
 async def test_answers_single_day_record_questions(chat, pg):
     await chat("+1 beer")
     await pg.execute("""INSERT INTO beers(user_id, group_id, quantity, drink_type, logged_at)
