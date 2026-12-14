@@ -112,6 +112,24 @@ async def test_drinks_and_zyn_count_from_when_they_were_sent(pg):
     assert await pg.fetchval("SELECT logged_at <= now() FROM beers WHERE drink_type='wine'")
 
 
+async def test_retroactive_drinks_land_on_their_day_within_limits(pg):
+    await database.init_db()
+    now = datetime.now(UTC)
+
+    def log(message_id: str, owner: bool = False):
+        ctx = ToolContext("g1", message_id, "alice", "Alice", None, [], is_owner=owner, sent_at=now)
+        return {t.__name__: t for t in create_tools(ctx)}["log_drinks"]
+
+    two_days = (now - timedelta(days=2)).isoformat()
+    assert (await log("r1")(2, "beer", occurred_at=two_days))["results"][0]["status"] == "logged"
+    assert await pg.fetchval("SELECT logged_at FROM beers") == now - timedelta(days=2)
+    assert (await log("r2")(1, "beer", occurred_at=(now + timedelta(days=1)).isoformat()))["error"]
+    assert (await log("r3")(1, "beer", occurred_at="2020-01-01"))["error"]
+    assert (await log("r4")(1, "beer", occurred_at="whenever"))["error"]
+    assert (await log("r5", owner=True)(1, "beer", occurred_at="2020-01-01"))["results"]
+    assert await pg.fetchval("SELECT count(*) FROM beers") == 2
+
+
 async def test_members_sharing_a_display_name_keep_their_own_stats(pg):
     await database.init_db()
     for uid in ("alex-1", "alex-2"):
