@@ -479,6 +479,26 @@ def create_tools(ctx: ToolContext) -> list[Callable]:
 
         return _summary(stats)
 
+    async def get_daily_records(
+        drink_type: str | None = None, target_user_id: str | None = None
+    ) -> dict:
+        """Get single-day drink records (Eastern days): the group's busiest day ever, the biggest
+        single days by one person, and one person's personal best day.
+
+        Args:
+            drink_type: Filter by type (beer, wine, cocktail, claw), or null for all.
+            target_user_id: Whose personal best day to include. Defaults to the message sender.
+        """
+        dt = DrinkType.from_string(drink_type) if drink_type else None
+        uid = _validate_user_id(ctx, target_user_id)
+        user = await _get_or_create_user(ctx, uid)
+        records = await beer_repo.get_daily_records(ctx.group_id, dt, user.id)
+        return {
+            "filter": dt.value if dt else "all",
+            "user": user.name,
+            **records,
+        }
+
     async def get_debt_leaderboard() -> dict:
         """Get the debt leaderboard showing who owes the most beers."""
         entries = await debt_repo.get_debt_leaderboard(ctx.group_id)
@@ -561,6 +581,7 @@ def create_tools(ctx: ToolContext) -> list[Callable]:
         get_recent_drinks,
         get_user_stats,
         get_group_stats,
+        get_daily_records,
         get_debt_leaderboard,
         get_split_g_leaderboard,
         get_million_countdown,

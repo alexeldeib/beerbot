@@ -144,6 +144,30 @@ async def test_members_sharing_a_display_name_keep_their_own_stats(pg):
     assert (empty["total"], empty["breakdown"], empty["last_drink_at"]) == (0, {}, None)
 
 
+async def test_daily_records_are_per_eastern_day_and_group(pg):
+    await database.init_db()
+    alice = (await user_repo.get_or_create("alice", "Alice")).id
+    bob = (await user_repo.get_or_create("bob", "Bob")).id
+    await pg.execute(
+        """INSERT INTO beers(user_id,group_id,quantity,drink_type,logged_at) VALUES
+           ($1,'g1',3,'beer','2026-03-10 15:00+00'),($1,'g1',4,'wine','2026-03-10 16:00+00'),
+           ($1,'g1',2,'beer','2026-03-12 15:00+00'),($2,'g1',5,'beer','2026-03-10 17:00+00'),
+           ($2,'g2',50,'beer','2026-03-11 17:00+00')""",
+        alice,
+        bob,
+    )
+    ctx = ToolContext("g1", "m1", "alice", "Alice", None, [])
+    records = {t.__name__: t for t in create_tools(ctx)}["get_daily_records"]
+    everything = await records()
+    assert everything["group_best_day"] == {"date": "2026-03-10", "total": 12}
+    assert everything["user_best_day"] == {"date": "2026-03-10", "total": 7}
+    assert everything["top_person_days"][0] == {"name": "Alice", "date": "2026-03-10", "total": 7}
+    beers = await records(drink_type="beer")
+    assert beers["group_best_day"]["total"] == 8
+    assert beers["top_person_days"][0]["name"] == "Bob"
+    assert (await records(drink_type="cocktail"))["group_best_day"] is None
+
+
 async def test_pace_runs_from_the_first_recent_drink_to_now(pg):
     await database.init_db()
     alice = (await user_repo.get_or_create("alice", "Alice")).id

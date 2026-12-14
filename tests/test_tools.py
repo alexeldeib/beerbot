@@ -34,7 +34,7 @@ def _find_tool(tools: list, name: str):
 
 class TestToolFactory:
     def test_create_tools_returns_20(self):
-        assert len(create_tools(_make_ctx())) == 20
+        assert len(create_tools(_make_ctx())) == 21
 
     def test_all_tools_are_async(self):
         import asyncio
@@ -70,6 +70,7 @@ class TestToolFactory:
             "get_recent_drinks",
             "get_user_stats",
             "get_group_stats",
+            "get_daily_records",
             "get_debt_leaderboard",
             "get_split_g_leaderboard",
             "get_million_countdown",
