@@ -111,6 +111,14 @@ async def test_owner_commands_override_house_rules(chat, pg, monkeypatch):
     assert sum(totals.values()) == 25 and set(totals) == {"beer", "cocktail"}
 
 
+async def test_answers_single_day_record_questions(chat, pg):
+    await chat("+1 beer")
+    await pg.execute("""INSERT INTO beers(user_id, group_id, quantity, drink_type, logged_at)
+        SELECT id, 'g1', 9, 'beer', now() - interval '20 days' FROM users""")
+    reply = await chat("Beerius what's my record for most drinks in a single day?")
+    assert "9" in reply
+
+
 def tools_called(rows) -> list[str]:
     return [tool["name"] for row in rows for tool in json.loads(row["tool_results"] or "[]")]
 

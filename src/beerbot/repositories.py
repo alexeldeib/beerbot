@@ -609,6 +609,62 @@ class BeerRepository:
             day_name = row["day"].strftime("%A")
             return (day_name, int(row["total"]))
 
+    async def get_daily_records(
+        self,
+        group_id: str,
+        drink_type: DrinkType | None = None,
+        user_id: int | None = None,
+        limit: int = 3,
+    ) -> dict:
+        """Single-day records (Eastern days): the group's busiest day, the biggest days by one
+        member (name, date, total), and optionally one member's own best day."""
+        pool = await get_pool()
+        kind = drink_type.value if drink_type else None
+        day = "DATE(b.logged_at AT TIME ZONE 'America/New_York')"
+
+        def day_row(row) -> dict:
+            return {"date": row["day"].isoformat(), "total": int(row["total"])}
+
+        async with pool.acquire() as conn:
+            group_row = await conn.fetchrow(
+                f"""
+                SELECT {day} AS day, SUM(b.quantity) AS total FROM beers b
+                WHERE b.group_id = $1 AND ($2::text IS NULL OR b.drink_type = $2)
+                GROUP BY day ORDER BY total DESC, day DESC LIMIT 1
+                """,
+                group_id,
+                kind,
+            )
+            people = await conn.fetch(
+                f"""
+                SELECT u.name, {day} AS day, SUM(b.quantity) AS total
+                FROM beers b JOIN users u ON u.id = b.user_id
+                WHERE b.group_id = $1 AND ($2::text IS NULL OR b.drink_type = $2)
+                GROUP BY b.user_id, u.name, day ORDER BY total DESC, day DESC LIMIT $3
+                """,
+                group_id,
+                kind,
+                limit,
+            )
+            user_row = None
+            if user_id is not None:
+                user_row = await conn.fetchrow(
+                    f"""
+                    SELECT {day} AS day, SUM(b.quantity) AS total FROM beers b
+                    WHERE b.group_id = $1 AND b.user_id = $3
+                      AND ($2::text IS NULL OR b.drink_type = $2)
+                    GROUP BY day ORDER BY total DESC, day DESC LIMIT 1
+                    """,
+                    group_id,
+                    kind,
+                    user_id,
+                )
+        return {
+            "group_best_day": day_row(group_row) if group_row else None,
+            "top_person_days": [{"name": r["name"], **day_row(r)} for r in people],
+            "user_best_day": day_row(user_row) if user_row else None,
+        }
+
     async def get_type_champions(
         self, group_id: str, since: datetime
     ) -> list[tuple[str, str, int]]:
