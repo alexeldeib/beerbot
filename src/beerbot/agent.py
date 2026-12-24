@@ -320,7 +320,7 @@ class BeerAgent:
     ) -> str | None:
         """The reply of the bot the router chose: beerdev, or Beerius."""
         if agent == "beerdev":
-            return await beerdev.process(message, self)
+            return await beerdev.process(message, self, history)
         return await self.process_message(message, history)
 
     async def run(self, system: str, contents: list, tools: list, source: str) -> str:

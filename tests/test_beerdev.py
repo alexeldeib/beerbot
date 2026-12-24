@@ -316,6 +316,32 @@ def answering(*turns):
     return agent
 
 
+async def test_beerdev_sees_the_recent_chat(pg):
+    # Sent its way by Beerius, a member asked beerdev about a chat it couldn't see.
+    await setup(pg)
+    asked = msg("beerius can you track single-day records?", id="h1")
+    pointed = GroupMeMessage(
+        id="h2",
+        group_id="g1",
+        user_id="b",
+        sender_id="b",
+        sender_type="bot",
+        name="beerius",
+        text='Ask beerdev: "beerdev, can you track single-day records?" ' + "!" * 300,
+        created_at=0,
+    )
+    for earlier in (asked, pointed):
+        await delivery.accept_context(earlier, "beerius")
+    await delivery.accept_message(msg("beerdev do that", id="q1"), "beerdev")
+    agent = answering([("reply", {"message": "On it."})])
+    assert await delivery.execute_one(agent)
+    system = agent.client.aio.models.generate_content.call_args.kwargs["config"].system_instruction
+    assert system.split("Recent chat (oldest first):\n")[1].splitlines() == [
+        "  [Pal]: beerius can you track single-day records?",
+        f"  [beerius (bot)]: {pointed.text[:200]}",
+    ]
+
+
 QUEUED = "💡 Queued: Track naps (https://github.com/alexeldeib/beerbot/issues/{}). I'll post when it ships."
 
 
