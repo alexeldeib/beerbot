@@ -27,8 +27,12 @@ PRICES: dict[str, list[tuple[date, float, float, float]]] = {
     "gemini-3.5-flash-lite": [(date(2026, 1, 1), 0.30, 2.50, 0.03)],
     "gemini-3.1-flash-lite": [(date(2026, 1, 1), 0.25, 1.50, 0.025)],
     "gemini-2.5-flash-lite": [(date(2026, 1, 1), 0.10, 0.40, 0.01)],
-    # Gemini 4 caches repeated prompt prefixes implicitly (no explicit caching).
+    # Gemini 4 caches repeated prompt prefixes implicitly (no explicit caching). From 2027-01-12
+    # writing a cache entry costs 1.25x the input rate; usage metadata doesn't report writes, so
+    # those are counted as plain input. ponytail: slightly low, close enough for a budget.
     "gemini-4-hydrogen": [(date(2026, 1, 1), 1.50, 7.50, 0.075)],
+    "gemini-helium": [(date(2026, 1, 1), 1.50, 7.50, 0.075)],
+    "gemini-4-helium": [(date(2026, 1, 1), 1.50, 7.50, 0.075)],
     "gemini-4-neon": [(date(2026, 1, 1), 3.00, 15.00, 0.15)],
     "gemini-4-argon": [
         (date(2026, 1, 1), 2.00, 10.00, 0.10),
@@ -150,7 +154,7 @@ async def report(conn) -> dict:
         "last_month_usd": round(previous, 2),
         "by_source": {name: t | {"usd": round(t["usd"], 2)} for name, t in by_source.items()},
         "unpriced_models": sorted(unpriced),
-        "prices": "Gemini list prices; gemini-3.6-flash doubles on 2027-01-01",
+        "prices": "Gemini list prices (usage.PRICES); gemini-3.6 and 3.8 Flash double on 2027-01-01",
     }
 
 

@@ -28,7 +28,7 @@ class Settings(BaseSettings):
 
     # Model adapters share the explicit loop and domain tools.
     llm_provider: Literal["google", "openai_compatible"] = "google"
-    llm_model: str = "gemini-3.6-flash"
+    llm_model: str = "gemini-4-hydrogen"
     llm_base_url: str | None = None
     llm_api_key: str | None = None
     llm_supports_images: bool = True
