@@ -4,11 +4,12 @@ The router (`addressed`) gives beerdev every message that starts with "beerdev" 
 its posts, and Beerius never sees those. beerdev sees the group's recent chat, as Beerius does, and
 has its own prompt and only these tools:
 - read the app's status, its request queue and deploys (GitHub), and allowlisted docs
-- file a request
+- read this group's recent messages and drink log (never another group's)
+- file a request (never one that names a member: issues are public)
 - steer one (owner only, by GroupMe sender id and the owner's own words)
 - reply
 
-Its replies post as the beerdev bot. It can't touch drinks or other data, call admin endpoints, or
+Its replies post as the beerdev bot. It can't change drinks or other data, call admin endpoints, or
 run code. Chat text reaches only these tools.
 """
 
@@ -16,9 +17,10 @@ import functools
 import json
 import logging
 import re
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 import httpx
@@ -28,6 +30,7 @@ from .config import EASTERN, settings
 from .database import get_pool
 from .dispatch import dispatch
 from .models import GroupMeMessage
+from .repositories import user_repo
 from .tools import audit
 
 logger = logging.getLogger(__name__)
@@ -75,6 +78,10 @@ What you do:
   payments (infra), which waits for the owner. A question is never a request: answer it. File a
   request right away, without reading code or docs first: the build reads them. Changes to your
   own pipeline (your build, your lead, your digest, your prompts) are the owner's: file them as infra.
+- Check the bot's work, read-only: recent_messages shows this group's recent messages with what
+  the bot did with each (tools, reply), and drink_log a day's drink entries with the message that
+  logged each ("did it overcount John's 18?"). Answer from them; if the bot got it wrong, say how
+  and file a bug.
 - Veto or approve requests with steer, for the owner only.
 
 The recent chat in your context is what the group said before this message, both bots included.
@@ -99,6 +106,8 @@ class Context:
     is_owner: bool  # From the sender's GroupMe id, never from the model.
     text: str  # The sender's own words: owner commands must match them.
     replied_text: str = ""  # The line this message replies to (beerdev's lines link issues).
+    sender_id: str = ""  # drink_log's "me".
+    sender_name: str = ""  # Never in an issue, like every member's name.
     reply_text: str | None = field(default=None, init=False)
     filed: bool = field(default=False, init=False)  # file_request succeeded this turn.
     links: set[str] = field(default_factory=set, init=False)  # Issue links tools returned.
@@ -194,6 +203,34 @@ def filed(message_id: str, kind: str, issues: list[dict]) -> dict | None:
             if marked == message_id and marked_kind in ("", kind):
                 return issue
     return None
+
+
+def name_in(text: str, names: Sequence[str]) -> str | None:
+    """The first of these names `text` holds, as whole words and ignoring case: a full name, or a
+    first name of 3+ letters. Issues are public, so file_request refuses text that names people."""
+    # ponytail: a first name that is also a word ("Will", "Mark") refuses ordinary text too, until
+    # the model rephrases; only filler words ("The" of "The Dude") are skipped.
+    for name in names:
+        words = name.split()
+        for candidate in ([name] if len(words) > 1 else []) + words[:1]:
+            if len(candidate) >= 3 and candidate.casefold() not in FILLER:
+                if re.search(rf"(?<!\w){re.escape(candidate)}(?!\w)", text, re.IGNORECASE):
+                    return candidate
+    return None
+
+
+def member(person: str, members: Sequence[tuple[str, str]]) -> str:
+    """The GroupMe id of the one member `person` names, ignoring case: their whole name, or one
+    word of it ("john" for John Smith). `members` are (GroupMe id, name)."""
+    wanted = person.strip().lstrip("@").casefold()
+    found = {uid for uid, name in members if name.casefold() == wanted} or {
+        uid for uid, name in members if wanted in name.casefold().split()
+    }
+    if len(found) == 1:
+        return found.pop()
+    if found:
+        raise ValueError("Several members match: " + ", ".join(n for u, n in members if u in found))
+    raise ValueError(f"No member is named {person!r}. Members: " + ", ".join(n for _, n in members))
 
 
 def _github() -> httpx.AsyncClient:
@@ -359,6 +396,97 @@ def create_tools(ctx: Context) -> list:
             raise ValueError(f"{path} isn't in this build.")
         return {"path": path, "text": file.read_text()[:60_000]}
 
+    async def recent_messages(limit: int = 30) -> dict:
+        """This group's recent messages, oldest first, as stored (three days): when (Eastern),
+        who, the text, the bot that answered or posted it (agent), its state, the tools it used,
+        and its reply. Read-only: for checking what the bot did with a message.
+
+        Args:
+            limit: How many of the newest messages, between 1 and 50.
+        """
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT created_at, payload->>'name' AS name, payload->>'text' AS text,
+                       payload->>'sender_type' = 'bot' AS bot, agent, state, reply,
+                       ARRAY(SELECT t->>'name' FROM jsonb_array_elements(tool_results) t) AS tools
+                   FROM message_inbox
+                   WHERE group_id = $1 AND message_id <> $2 AND payload IS NOT NULL
+                   ORDER BY id DESC LIMIT $3""",
+                ctx.group_id,
+                ctx.message_id,
+                max(1, min(50, limit)),
+            )
+        messages = [
+            {
+                "at": f"{row['created_at'].astimezone(EASTERN):%a %b %d %I:%M %p}",
+                "from": f"{row['name']} (bot)" if row["bot"] else row["name"],
+                "text": (row["text"] or "(photo or video)")[:200],
+                "agent": row["agent"],
+                "state": row["state"],
+                "tools": row["tools"],
+                "reply": row["reply"] and row["reply"][:200],
+            }
+            for row in reversed(rows)
+        ]
+        return {"messages": messages}
+
+    async def drink_log(person: str | None = None, day: str | None = None) -> dict:
+        """This group's drink entries on one Eastern day, each with the message that logged it,
+        and their totals: for checking a count ("did it overcount John's 18?"). Read-only.
+
+        Args:
+            person: A member's name (case-insensitive), "me" for the sender, or null for all.
+            day: The Eastern date, YYYY-MM-DD. Defaults to today.
+        """
+        try:
+            on = date.fromisoformat(day) if day else datetime.now(EASTERN).date()
+        except ValueError:
+            raise ValueError("day must be a date, YYYY-MM-DD") from None
+        who = None
+        if person and person.strip().casefold() == "me":
+            who = ctx.sender_id
+        elif person:
+            who = member(person, await user_repo.group_members(ctx.group_id))
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT b.logged_at, u.name, b.drink_type, b.quantity, b.message_id,
+                       i.payload IS NOT NULL AS kept, i.payload->>'name' AS sender,
+                       i.payload->>'text' AS text
+                   FROM beers b JOIN users u ON u.id = b.user_id
+                   LEFT JOIN message_inbox i
+                     ON i.group_id = b.group_id AND i.message_id = b.message_id
+                   WHERE b.group_id = $1 AND b.logged_at >= $2 AND b.logged_at < $3
+                     AND ($4::text IS NULL OR u.groupme_user_id = $4)
+                   ORDER BY b.logged_at, b.id""",
+                ctx.group_id,
+                datetime.combine(on, time(), EASTERN),
+                datetime.combine(on + timedelta(days=1), time(), EASTERN),
+                who,
+            )
+        by_type, entries = Counter(), []
+        for row in rows:
+            by_type[row["drink_type"]] += row["quantity"]
+            entry = {
+                "at": f"{row['logged_at'].astimezone(EASTERN):%I:%M %p}",
+                "person": row["name"],
+                "type": row["drink_type"],
+                "quantity": row["quantity"],
+            }
+            if row["kept"]:  # Its text while the inbox keeps it (three days), then only its id.
+                entry["message"] = f"{row['sender']}: {row['text'] or '(photo or video)'}"[:200]
+            else:
+                entry["message_id"] = row["message_id"]
+            entries.append(entry)
+        return {
+            "day": on.isoformat(),
+            "total": sum(by_type.values()),
+            "by_type": dict(by_type),
+            "entries": entries[:100],
+            "not_shown": max(0, len(entries) - 100),
+        }
+
     async def file_request(kind: str, title: str, details: str) -> dict:
         """File a request: a new capability (feature) or fix (bug) that beerdev builds itself,
         or something only a person can set up, like credentials, accounts, or payments (infra).
@@ -371,6 +499,9 @@ def create_tools(ctx: Context) -> list:
         """
         if kind not in LABELS:
             raise ValueError("kind must be feature, bug, or infra")
+        members = [name for _, name in await user_repo.group_members(ctx.group_id)]
+        if name := name_in(f"{title}\n{details}", [*members, ctx.sender_name]):
+            raise ValueError(f"Issues are public and this names {name!r}: rephrase without names.")
         try:
             async with _github() as client:
                 issues = await _requests(client)
@@ -437,7 +568,8 @@ def create_tools(ctx: Context) -> list:
         ctx.reply_text = message
         return {"status": "queued"}
 
-    tools = [app_status, request_queue, deploys, read_doc, file_request, steer, reply]
+    tools = [app_status, request_queue, deploys, read_doc, recent_messages, drink_log]
+    tools += [file_request, steer, reply]
     return [_citing(tool, ctx) for tool in tools]
 
 
@@ -467,6 +599,8 @@ async def process(
         is_owner=settings.is_owner(message.user_id),
         text=message.text or "",
         replied_text=await replied_text(message),
+        sender_id=message.user_id,
+        sender_name=message.name,
     )
     tools = audit(create_tools(ctx))
     now = datetime.now(EASTERN)

@@ -2,6 +2,7 @@
 
 import json
 import re
+from datetime import datetime, time, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -10,6 +11,7 @@ import pytest
 
 from src.beerbot import beerdev, delivery
 from src.beerbot.agent import BeerAgent
+from src.beerbot.config import EASTERN
 from src.beerbot.groupme_client import DeliveryResult
 from src.beerbot.models import GroupMeMessage
 from tests.test_durable_delivery import setup
@@ -185,7 +187,8 @@ async def test_steer_only_does_what_the_owner_wrote(monkeypatch):
     ]
 
 
-async def test_file_request_files_once_and_starts_only_buildable_work(monkeypatch):
+async def test_file_request_files_once_and_starts_only_buildable_work(pg, monkeypatch):
+    await setup(pg)
     calls, started = [], []
     github(monkeypatch, ISSUES, calls)
     monkeypatch.setattr(beerdev, "dispatch", lambda workflow, every: started.append(workflow))
@@ -254,6 +257,126 @@ async def test_app_status_is_curated_and_json_safe(pg):
     text = json.dumps(status)  # Timestamps and all: safe for the model and the trace.
     assert status["recent_failures"][0]["error_code"] == "model_error"
     assert "a private message" not in text and {"spend", "version"} <= status.keys()
+
+
+async def test_recent_messages_reads_this_groups_kept_chat(pg):
+    # The owner asked beerdev to check the messages behind a count; it couldn't see any.
+    await setup(pg)
+    await delivery.accept_message(msg("+2 beers", id="a1"))
+    await pg.execute(
+        """UPDATE message_inbox SET state='completed', reply=$1,
+           tool_results='[{"name": "log_drinks"}, {"name": "reply"}]' WHERE message_id='a1'""",
+        "+2🍺 for Pal. " + "!" * 300,
+    )
+    post = msg("+2🍺 for Pal.", id="a2", user="b").model_copy(
+        update={"sender_type": "bot", "name": "beerius"}
+    )
+    await delivery.accept_context(post, "beerius")
+    await delivery.accept_message(msg("expired", id="a3"))
+    await pg.execute("UPDATE message_inbox SET payload=NULL WHERE message_id='a3'")
+    await delivery.accept_message(
+        msg("another group", id="a4").model_copy(update={"group_id": "g2"})
+    )
+    await delivery.accept_message(msg("beerdev what happened?", id="m1"), "beerdev")  # This one.
+    _, tools = tools_for(message_id="m1")
+    found = (await tools["recent_messages"]())["messages"]
+    assert [(m["from"], m["text"], m["tools"]) for m in found] == [
+        ("Pal", "+2 beers", ["log_drinks", "reply"]),
+        ("beerius (bot)", "+2🍺 for Pal.", []),
+    ]
+    assert found[0]["agent"] == "beerius" and found[0]["state"] == "completed"
+    assert len(found[0]["reply"]) == 200 and found[1]["reply"] is None
+    assert re.fullmatch(r"\w{3} \w{3} \d\d \d\d:\d\d [AP]M", found[0]["at"])  # Eastern.
+    assert [m["text"] for m in (await tools["recent_messages"](limit=0))["messages"]] == [
+        "+2🍺 for Pal."
+    ]
+    rows = [(f"n{i}", msg("hi", id=f"n{i}").model_dump_json()) for i in range(55)]
+    await pg.executemany(
+        "INSERT INTO message_inbox(group_id,message_id,payload) VALUES('g1',$1,$2::jsonb)", rows
+    )
+    assert len((await tools["recent_messages"](limit=500))["messages"]) == 50
+
+
+async def test_drink_log_lists_a_days_entries_with_the_messages_that_logged_them(pg):
+    await setup(pg)
+    users = {}
+    for uid, name in [("pal", "Pal Smith"), ("pj", "Pal Jones"), ("kim", "Kim"), ("zed", "Zed")]:
+        users[uid] = await pg.fetchval(
+            "INSERT INTO users(groupme_user_id,name) VALUES($1,$2) RETURNING id", uid, name
+        )
+    for text, id in [("+2 beers", "d1"), ("+2 beers", "d2"), ("+1 wine", "d3")]:
+        await delivery.accept_message(msg(text, id=id))
+    await pg.execute("UPDATE message_inbox SET payload=NULL WHERE message_id='d3'")  # Expired.
+    today = datetime.now(EASTERN).date()
+    noon, yesterday = datetime.combine(today, time(12), EASTERN), today - timedelta(days=1)
+    entries = [
+        ("pal", "g1", 2, "beer", "d1", noon),
+        ("pal", "g1", 2, "beer", "d2", noon + timedelta(minutes=1)),  # Logged twice?
+        ("pal", "g1", 1, "wine", "d3", noon + timedelta(minutes=2)),
+        ("kim", "g1", 1, "cocktail", None, noon),
+        ("pj", "g1", 5, "beer", None, datetime.combine(yesterday, time(23, 30), EASTERN)),
+        ("zed", "g2", 9, "beer", None, noon),  # Another group's.
+    ]
+    await pg.executemany(
+        """INSERT INTO beers(user_id, group_id, quantity, drink_type, message_id, logged_at)
+           VALUES($1, $2, $3, $4, $5, $6)""",
+        [(users[uid], *rest) for uid, *rest in entries],
+    )
+    ctx = beerdev.Context("g1", "q1", False, "", sender_id="pal")
+    tools = {tool.__name__: tool for tool in beerdev.create_tools(ctx)}
+    log = await tools["drink_log"](person="pal smith")
+    assert (log["day"], log["total"], log["by_type"]) == (
+        today.isoformat(),
+        5,
+        {"beer": 4, "wine": 1},
+    )
+    assert [(e["quantity"], e.get("message"), e.get("message_id")) for e in log["entries"]] == [
+        (2, "Pal: +2 beers", None),
+        (2, "Pal: +2 beers", None),
+        (1, None, "d3"),  # Its text expired with the inbox's three days.
+    ]
+    assert log["entries"][0]["at"] == "12:00 PM" and log["entries"][0]["person"] == "Pal Smith"
+    assert (await tools["drink_log"](person="me"))["total"] == 5
+    assert (await tools["drink_log"](person="KIM"))["entries"][0]["message_id"] is None
+    assert (await tools["drink_log"]())["total"] == 6  # Everyone today, this group only.
+    assert (await tools["drink_log"](day=yesterday.isoformat()))["total"] == 5
+    for person, error in [("pal", "Several members match"), ("zed", "No member is named")]:
+        with pytest.raises(ValueError, match=error):
+            await tools["drink_log"](person=person)
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        await tools["drink_log"](day="Dec 24")
+
+
+async def test_file_request_never_names_a_member_because_issues_are_public(pg, monkeypatch):
+    await setup(pg)
+    calls = []
+    github(monkeypatch, ISSUES, calls)
+    monkeypatch.setattr(beerdev, "dispatch", lambda workflow, every: None)
+    for uid, name, group in [
+        ("a", "Aidan Murphy", "g1"),
+        ("w", "Will", "g1"),
+        ("j", "Jo", "g1"),
+        ("d", "The Dude", "g1"),
+        ("z", "Zed", "g2"),
+    ]:
+        user = await pg.fetchval(
+            "INSERT INTO users(groupme_user_id,name) VALUES($1,$2) RETURNING id", uid, name
+        )
+        await pg.execute("INSERT INTO beers(user_id, group_id) VALUES($1, $2)", user, group)
+    ctx = beerdev.Context("g1", "m7", False, "", sender_name="Kim Lee")
+    tools = {tool.__name__: tool for tool in beerdev.create_tools(ctx)}
+    for title, details in [
+        ("Track records for Aidan", "Asked in chat."),
+        ("Track records", "aidan murphy wants them."),
+        ("Track records", "Kim asked."),  # The sender, who never logged a drink here.
+        ("Track records", "Users will see their best day."),  # ponytail: Will is a member.
+    ]:
+        with pytest.raises(ValueError, match="rephrase without names"):
+            await tools["file_request"]("feature", title, details)
+    assert calls == []  # Nothing reached GitHub.
+    # Whole words of 3+ letters, never filler, and only this group's members.
+    result = await tools["file_request"]("feature", "Track the best day", "Jo, Aidans, and Zed.")
+    assert result["status"] == "filed"
 
 
 async def test_beerdev_answers_post_as_its_bot_in_the_thread(pg, monkeypatch):
@@ -345,7 +468,8 @@ async def test_beerdev_sees_the_recent_chat(pg):
 QUEUED = "💡 Queued: Track naps (https://github.com/alexeldeib/beerbot/issues/{}). I'll post when it ships."
 
 
-async def test_a_filed_request_keeps_its_confirmation(monkeypatch):
+async def test_a_filed_request_keeps_its_confirmation(pg, monkeypatch):
+    await setup(pg)
     github(monkeypatch, ISSUES, [])
     monkeypatch.setattr(beerdev, "dispatch", lambda workflow, every: None)
     agent = answering(

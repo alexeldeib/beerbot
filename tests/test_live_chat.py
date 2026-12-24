@@ -8,6 +8,7 @@ import json
 import re
 import time
 import os
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -67,6 +68,33 @@ async def chat(pg):
 
     send.echo = echo
     return send
+
+
+@pytest.fixture
+def github(monkeypatch):
+    """beerdev's GitHub, faked: nothing queued or deployed, and new issues are taken. Returns the
+    writes it got, so no scenario files a real issue or starts a real build."""
+    from src.beerbot.agent import settings
+
+    writes = []
+
+    def respond(request):
+        if request.method == "GET":
+            runs = request.url.path.endswith("/runs")
+            return httpx.Response(200, json={"workflow_runs": []} if runs else [])
+        writes.append((request.method, request.url.path))
+        return httpx.Response(201, json={"number": 77})
+
+    monkeypatch.setattr(settings, "github_token", "t")
+    monkeypatch.setattr(beerdev, "dispatch", lambda workflow, every: True)
+    monkeypatch.setattr(
+        beerdev,
+        "_github",
+        lambda: httpx.AsyncClient(
+            base_url="https://api.github.com", transport=httpx.MockTransport(respond)
+        ),
+    )
+    return writes
 
 
 async def test_logs_a_beer_and_answers_stats(chat, pg):
@@ -134,6 +162,38 @@ async def test_beerdev_answers_spend_and_health_from_live_status(chat, pg):
     rows = await pg.fetch("SELECT agent, tool_results FROM message_inbox ORDER BY id DESC LIMIT 1")
     assert rows[0]["agent"] == "beerdev" and "app_status" in tools_called(rows)
     assert reply and "$" in reply, reply  # Answered, not filed for a human.
+
+
+async def test_beerdev_checks_a_count_against_the_drink_log(chat, pg, github):
+    # Asked to check an 18-drink day for an overcount, beerdev could see neither the messages
+    # nor the drinks. Here a correction ("I mean 2 total") was logged as two more beers.
+    alice = await pg.fetchval(
+        "INSERT INTO users(groupme_user_id,name) VALUES('alice','Alice') RETURNING id"
+    )
+    for n, (text, beers) in enumerate([("+1 beer", 1), ("+2 beers", 2), ("I mean 2 total", 2)]):
+        said = GroupMeMessage(
+            id=f"seed-{n}",
+            group_id="g1",
+            user_id="alice",
+            sender_id="alice",
+            sender_type="user",
+            name="Alice",
+            text=text,
+            created_at=int(time.time()),
+        )
+        await accept_context(said, "beerius")  # Handled already.
+        await pg.execute(
+            """INSERT INTO beers(user_id, group_id, quantity, drink_type, message_id, logged_at)
+               VALUES($1, 'g1', $2, 'beer', $3, $4)""",
+            alice,
+            beers,
+            said.id,
+            datetime.now(UTC) - timedelta(seconds=30 - n),
+        )
+    reply = await chat("beerdev did we overcount alice's drinks today?", sender="boss")
+    rows = await pg.fetch("SELECT agent, tool_results FROM message_inbox ORDER BY id DESC LIMIT 1")
+    assert rows[0]["agent"] == "beerdev" and "drink_log" in tools_called(rows)
+    assert reply and re.search(r"\d", reply), reply  # It gives a count.
 
 
 async def test_beerdev_files_requests_and_only_the_owner_steers(chat, pg, monkeypatch):
