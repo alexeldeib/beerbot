@@ -164,6 +164,17 @@ async def test_beerdev_answers_spend_and_health_from_live_status(chat, pg):
     assert reply and "$" in reply, reply  # Answered, not filed for a human.
 
 
+async def test_beerdev_researches_a_model_upgrade_and_files_nothing_for_a_question(
+    chat, pg, github
+):
+    # The owner wants beerdev to research upgrades: the key's models, their prices, the web.
+    reply = await chat("beerdev what's the best Gemini model we could switch to?")
+    rows = await pg.fetch("SELECT agent, tool_results FROM message_inbox ORDER BY id DESC LIMIT 1")
+    assert rows[0]["agent"] == "beerdev" and "models" in tools_called(rows)
+    assert reply and "gemini" in reply.lower(), reply  # It names a model.
+    assert ("POST", "/repos/alexeldeib/beerbot/issues") not in github  # A question: answered.
+
+
 async def test_beerdev_checks_a_count_against_the_drink_log(chat, pg, github):
     # Asked to check an 18-drink day for an overcount, beerdev could see neither the messages
     # nor the drinks. Here a correction ("I mean 2 total") was logged as two more beers.

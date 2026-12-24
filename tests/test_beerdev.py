@@ -2,7 +2,8 @@
 
 import json
 import re
-from datetime import datetime, time, timedelta
+from collections import Counter
+from datetime import date, datetime, time, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -402,6 +403,105 @@ async def test_beerdev_answers_post_as_its_bot_in_the_thread(pg, monkeypatch):
     assert await delivery.execute_one(agent)
     history = agent.process_message.await_args.args[1]
     assert [(m.name, m.text) for m in history] == [("Pal", "beerdev what's our spend?")]
+
+
+def gemini_tools(monkeypatch) -> tuple[BeerAgent, dict]:
+    """beerdev's tools on a synthetic Gemini client, with the configured model pinned."""
+    from google import genai
+
+    agent = BeerAgent()
+    agent.client = genai.Client(api_key="synthetic")
+    monkeypatch.setattr(beerdev.settings, "llm_model", "gemini-3.6-flash")
+    ctx = beerdev.Context("g1", "m1", False, "")
+    return agent, {tool.__name__: tool for tool in beerdev.create_tools(ctx, agent)}
+
+
+async def test_models_lists_the_keys_text_models_with_their_prices(monkeypatch):
+    from google.genai import errors, types
+
+    listed = [
+        ("gemini-3.6-flash", "generateContent", "countTokens"),
+        ("gemini-4-hydrogen", "generateContent"),
+        ("gemini-9-flash", "generateContent"),  # Newer than the price table.
+        ("gemini-3.6-flash-preview-tts", "generateContent"),
+        ("gemini-3.6-flash-image", "generateContent"),
+        ("gemini-live-3.6-flash", "bidiGenerateContent", "generateContent"),
+        ("gemini-robotics-er-2", "generateContent"),
+        ("gemini-embedding-002", "embedContent"),
+        ("gemma-4-27b-it", "generateContent"),
+    ]
+
+    async def pages():
+        for name, *actions in listed:
+            yield types.Model(name=f"models/{name}", supported_actions=actions)
+
+    agent, tools = gemini_tools(monkeypatch)
+    agent.client.aio.models.list = AsyncMock(return_value=pages())
+    prices = {
+        "gemini-3.6-flash": [
+            (date(2026, 1, 1), 0.75, 3.75, 0.075),
+            (date(2027, 1, 1), 1.5, 7.5, 0.15),
+        ],
+        "gemini-4-hydrogen": [(date(2026, 1, 1), 1.5, 7.5, 0.075)],
+    }
+    monkeypatch.setattr(beerdev.usage, "PRICES", prices)
+    found = await tools["models"]()
+    flash = [["2026-01-01", 0.75, 3.75, 0.075], ["2027-01-01", 1.5, 7.5, 0.15]]  # It doubles.
+    assert found["configured"] == {"gemini-3.6-flash": flash}
+    assert found["available"] == {
+        "gemini-3.6-flash": flash,
+        "gemini-4-hydrogen": [["2026-01-01", 1.5, 7.5, 0.075]],
+        "gemini-9-flash": None,
+    }
+    assert found["unpriced"] == ["gemini-9-flash"]
+    agent.client.aio.models.list = AsyncMock(side_effect=errors.ServerError(503, {}))
+    with pytest.raises(ValueError, match="didn't list"):
+        await tools["models"]()
+    _, tools = tools_for()  # No Gemini client (another provider): an error to report.
+    with pytest.raises(ValueError, match="Gemini client"):
+        await tools["models"]()
+
+
+async def test_web_search_grounds_an_answer_counts_its_tokens_and_stops_for_the_day(monkeypatch):
+    from google.genai import types
+
+    redirect = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc"
+    grounding = types.GroundingMetadata(
+        grounding_chunks=[
+            types.GroundingChunk(web=types.GroundingChunkWeb(uri=redirect, title="ai.google.dev")),
+            types.GroundingChunk(),  # Not a web source.
+        ]
+    )
+    part = types.Part(text="gemini-3.8-flash costs $0.75 per 1M input tokens. " * 50)
+    answer = types.GenerateContentResponse(
+        candidates=[
+            types.Candidate(
+                content=types.Content(role="model", parts=[part]),
+                finish_reason="STOP",
+                grounding_metadata=grounding,
+            )
+        ],
+        usage_metadata=types.GenerateContentResponseUsageMetadata(
+            prompt_token_count=40, candidates_token_count=300
+        ),
+    )
+    agent, tools = gemini_tools(monkeypatch)
+    agent.client.aio.models.generate_content = AsyncMock(return_value=answer)
+    recorded = []
+    monkeypatch.setattr(beerdev.usage, "record", lambda *args: recorded.append(args))
+    monkeypatch.setattr(beerdev, "SEARCHES", Counter())
+    found = await tools["web_search"]("Gemini 3.8 Flash API price")
+    assert len(found["answer"]) == 1200
+    assert found["sources"] == [{"title": "ai.google.dev", "url": redirect}]
+    call = agent.client.aio.models.generate_content.call_args.kwargs
+    assert (call["model"], call["contents"]) == ("gemini-3.6-flash", "Gemini 3.8 Flash API price")
+    assert call["config"].tools[0].google_search is not None  # Grounded in Google Search.
+    assert recorded == [("beerdev", "gemini-3.6-flash", answer.usage_metadata)]
+    for _ in range(beerdev.SEARCHES_A_DAY - 1):
+        await tools["web_search"]("again")
+    with pytest.raises(ValueError, match="No searches left today"):
+        await tools["web_search"]("one too many")
+    assert agent.client.aio.models.generate_content.await_count == beerdev.SEARCHES_A_DAY
 
 
 def test_the_image_ships_every_doc_beerdev_can_read():

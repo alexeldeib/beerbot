@@ -5,6 +5,7 @@ its posts, and Beerius never sees those. beerdev sees the group's recent chat, a
 has its own prompt and only these tools:
 - read the app's status, its request queue and deploys (GitHub), and allowlisted docs
 - read this group's recent messages and drink log (never another group's)
+- list the Gemini models the app's key can use, and search the web about them (20 times a day)
 - file a request (never one that names a member: issues are public)
 - steer one (owner only, by GroupMe sender id and the owner's own words)
 - reply, or hand a message about drinks to Beerius (Beerius hands beerdev its messages too)
@@ -20,10 +21,13 @@ import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 
 import httpx
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types
 
 from . import delivery, usage
 from .config import EASTERN, settings
@@ -65,6 +69,13 @@ ACTION_WORDS = {
     ),
 }
 FILLER = {"the", "and", "for", "that", "this", "with", "one", "bot", "pls", "please", "beerdev"}
+# Gemini models that don't chat: speech, images, realtime, robotics, embeddings, and the like.
+NOT_CHAT = re.compile(r"tts|image|live|audio|transcri|robotics|embed|computer-use", re.I)
+# ponytail: counted in memory, so a restart resets it. Search grounding on Gemini 3+ is 5,000 free
+# requests a month, then $14 per 1,000, capped at 1,500 a day per project; usage.py counts only
+# its tokens.
+SEARCHES_A_DAY = 20
+SEARCHES: Counter[date] = Counter()
 
 PROMPT = """You are beerdev, the developer behind Beerius, the drink-tracking bot in this GroupMe
 group. People reach you by starting a message with "beerdev" or by replying to your posts, and
@@ -83,6 +94,12 @@ What you do:
   logged each ("did it overcount John's 18?"). Answer from them; if the bot got it wrong, say how
   and file a bug.
 - Veto or approve requests with steer, for the owner only.
+- Models: for questions about upgrading ("what's the best model we could switch to?"), look with
+  models and web_search (newer Gemini models and their official prices), then recommend one. On a
+  clear ask ("switch to X", "upgrade"), file a feature titled "Switch the default model to <id>"
+  whose details give the official prices you found, with source links, and say the build's live
+  tests will run on the new model. Switching is a code change (llm_model's default in config.py
+  and usage.PRICES), never something you do live.
 - Drinks are Beerius's: when a message wants drinks logged or corrected, or asks for drink stats
   or records ("what was my single day record?"), call hand_to_beerius instead of replying, and
   Beerius answers it. Checking whether the bot counted right is yours.
@@ -243,6 +260,13 @@ def member(person: str, members: Sequence[tuple[str, str]]) -> str:
     raise ValueError(f"No member is named {person!r}. Members: " + ", ".join(n for _, n in members))
 
 
+def _gemini(beerius) -> genai.Client:
+    """The app's Gemini client: listing models and searching need the Google provider."""
+    if not isinstance(getattr(beerius, "client", None), genai.Client):
+        raise ValueError("This needs the bot's Gemini client, which isn't configured here.")
+    return beerius.client
+
+
 def _github() -> httpx.AsyncClient:
     if not settings.github_token:
         raise ValueError("GitHub access isn't configured here; say you can't check right now.")
@@ -315,8 +339,9 @@ async def _steer(client: httpx.AsyncClient, issues: list[dict], action: str, num
     return {"status": "vetoed after shipping; removal queued", "title": title, "url": _url(number)}
 
 
-def create_tools(ctx: Context) -> list:
-    """beerdev's whole reach. GitHub failures go back to the model as errors to report."""
+def create_tools(ctx: Context, beerius=None) -> list:
+    """beerdev's whole reach. GitHub and Gemini failures go back to the model as errors to report.
+    `beerius` (the BeerAgent) lends its Gemini client to models and web_search."""
 
     async def app_status() -> dict:
         """The bot's live health: recent failed messages (error type and code location, never
@@ -497,6 +522,63 @@ def create_tools(ctx: Context) -> list:
             "not_shown": max(0, len(entries) - 100),
         }
 
+    async def models() -> dict:
+        """The model the bot runs on and the Gemini text models the app's key can use, with their
+        known list prices, dated changes included. For questions about upgrading."""
+        client, found = _gemini(beerius), []
+        try:
+            async for model in await client.aio.models.list():
+                name = (model.name or "").removeprefix("models/")
+                chats = "generateContent" in (model.supported_actions or [])
+                if name.startswith("gemini") and chats and not NOT_CHAT.search(name):
+                    found.append(name)
+        except (genai_errors.APIError, httpx.HTTPError) as exc:
+            raise ValueError(f"Gemini didn't list its models ({type(exc).__name__}).") from exc
+        return _plain(
+            {
+                "configured": {settings.llm_model: usage.PRICES.get(settings.llm_model)},
+                "available": {name: usage.PRICES.get(name) for name in found},
+                "unpriced": [name for name in found if name not in usage.PRICES],
+                "prices": "USD per 1M tokens: [in effect from, input, output (thinking "
+                "included), cached input]; a later row is a dated change. Find unpriced models' "
+                "official prices with web_search.",
+            }
+        )
+
+    async def web_search(query: str) -> dict:
+        """Search the web for research about the bot's own models, prices, and tools, such as
+        newer Gemini models and their official prices. Not for general questions.
+
+        Args:
+            query: What to find, e.g. "Gemini API pricing per 1M tokens for gemini-3.8-flash".
+        """
+        client, today = _gemini(beerius), datetime.now(UTC).date()
+        if SEARCHES[today] >= SEARCHES_A_DAY:
+            raise ValueError("No searches left today: answer from what you have.")
+        SEARCHES[today] += 1
+        try:
+            response = await client.aio.models.generate_content(
+                model=settings.llm_model,
+                contents=query,
+                config=types.GenerateContentConfig(
+                    system_instruction="Answer in under 150 words, with exact figures and dates.",
+                    tools=[types.Tool(google_search=types.GoogleSearch())],
+                ),
+            )
+        except (genai_errors.APIError, httpx.HTTPError) as exc:
+            raise ValueError(f"The search failed ({type(exc).__name__}).") from exc
+        usage.record("beerdev", settings.llm_model, response.usage_metadata)
+        candidate = (response.candidates or [None])[0]
+        grounding = candidate and candidate.grounding_metadata
+        # ponytail: grounding links are Google redirects, not the pages; following each to its
+        # page would take a request apiece.
+        sources = [
+            {"title": chunk.web.title, "url": chunk.web.uri}
+            for chunk in (grounding and grounding.grounding_chunks) or []
+            if chunk.web and chunk.web.uri
+        ]
+        return {"answer": (response.text or "")[:1200], "sources": sources[:8]}
+
     async def file_request(kind: str, title: str, details: str) -> dict:
         """File a request: a new capability (feature) or fix (bug) that beerdev builds itself,
         or something only a person can set up, like credentials, accounts, or payments (infra).
@@ -584,8 +666,9 @@ def create_tools(ctx: Context) -> list:
         ctx.handed_off = True
         return {"status": "Beerius answers it"}
 
-    tools = [app_status, request_queue, deploys, read_doc, recent_messages, drink_log]
-    tools += [file_request, steer, reply] + ([hand_to_beerius] if ctx.may_hand_off else [])
+    tools = [app_status, request_queue, deploys, read_doc, recent_messages, drink_log, models]
+    tools += [web_search, file_request, steer, reply]
+    tools += [hand_to_beerius] if ctx.may_hand_off else []
     return [_citing(tool, ctx) for tool in tools]
 
 
@@ -623,7 +706,7 @@ async def process(
         sender_name=message.name,
         may_hand_off=not handed_over,
     )
-    tools = audit(create_tools(ctx))
+    tools = audit(create_tools(ctx, beerius))
     now = datetime.now(EASTERN)
     lines = [
         PROMPT,
