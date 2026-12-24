@@ -184,8 +184,27 @@ def deploy_labels(issues: list[dict], now: datetime) -> list[str]:
 def check_spend(
     github: httpx.Client, repo: str, issues: list[dict], app: httpx.Client, admin: dict
 ) -> str:
-    """Once a day: at most one inbox issue a month when model spend is over budget."""
+    """Once a day: at most one inbox issue a month when model spend is over budget, and one for
+    each list-price change of the bot's model in the next 30 days."""
     spend = app.get("/admin/usage", headers=admin).raise_for_status().json()
+    for change in spend.get("price_changes", []):
+        marker = f"<!-- ops:key=price-{change['model']}-{change['on']} -->"
+        if any(marker in (i.get("body") or "") for i in issues):
+            continue
+        body = (
+            f"{marker}\n{change['model']}, the bot's model, changes list price on {change['on']}: "
+            f"${change['input']:.2f} input and ${change['output']:.2f} output per 1M tokens.\n\n"
+            'Ask beerdev in the chat, "beerdev, what should we switch to?": it compares the models '
+            "the app's key can use, with their official prices, and files the switch you choose."
+        )
+        github.post(
+            f"/repos/{repo}/issues",
+            json={
+                "title": f"Model price changes on {change['on']}: {change['model']}",
+                "labels": NEEDS_OWNER,
+                "body": body,
+            },
+        ).raise_for_status()
     line = (
         f"model spend ${spend['usd']:.2f} so far in {spend['month']}, "
         f"${spend['projected_usd']:.2f} projected, budget ${spend['budget_usd']:.2f}"
@@ -491,8 +510,8 @@ def file_failures(
 def sweep(
     github: httpx.Client, repo: str, issues: list[dict], app: httpx.Client, admin: dict
 ) -> str:
-    """The daily sweep: expiring credentials, failure classes, and spend. No probes or incidents:
-    the */5 checks own those."""
+    """The daily sweep: expiring credentials, failure classes, and spend (budget and the model's
+    price changes). No probes or incidents: the */5 checks own those."""
     expiring = check_expiry(github, repo, issues, datetime.now(UTC).date())
     classes = file_failures(github, repo, issues, app, admin)
     spend = check_spend(github, repo, issues, app, admin)

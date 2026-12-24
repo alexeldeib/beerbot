@@ -551,3 +551,26 @@ def test_spend_over_budget_files_one_inbox_issue_a_month():
     spend["over_budget"] = False
     ops.check_spend(github, "o/r", [], app, {})
     assert len(posted) == 1
+
+
+def test_a_price_change_of_the_bots_model_gets_one_inbox_issue():
+    change = {"model": "gemini-3.6-flash", "on": "2027-01-01", "input": 1.5, "output": 7.5}
+    spend = {"month": "2026-12", "usd": 1.0, "projected_usd": 2.0, "budget_usd": 5.0}
+    spend["price_changes"] = [change]
+    app = httpx.Client(
+        base_url="https://x.test",
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=spend)),
+    )
+    fake = FakeGitHub()
+    ops.check_spend(fake.client(), "o/r", fake.issues, app, {})
+    ops.check_spend(fake.client(), "o/r", fake.issues, app, {})  # The next day's sweep.
+    assert [issue["title"] for issue in fake.created] == [
+        "Model price changes on 2027-01-01: gemini-3.6-flash"
+    ]
+    issue = fake.created[0]
+    assert issue["labels"] == ops.NEEDS_OWNER
+    assert "$1.50 input and $7.50 output per 1M tokens" in issue["body"]
+    assert '"beerdev, what should we switch to?"' in issue["body"]
+    change["on"] = "2027-02-01"  # A later change: an issue of its own.
+    ops.check_spend(fake.client(), "o/r", fake.issues, app, {})
+    assert len(fake.created) == 2
