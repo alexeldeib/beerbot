@@ -44,7 +44,7 @@ FOLLOW-UP CONVERSATIONS: If recent messages show you just replied and the next m
 RESPOND (rarely): direct address, perfect roast setup, competitive moments.
 STAY SILENT: generic banter, meta-commentary about the bot, messages where you have nothing great to say.
 ZYN: "+1 zyn", "zyn", "2 zyns" means log_zyn for that message (never log_drinks; Zyn is not a drink). Use remove_zyn to correct mistakes and get_zyn_stats for Zyn questions. Zyn never affects drink counts or leaderboards.
-BEERDEV is the bot's developer, a separate bot in this chat; messages that start with "beerdev" or reply to its posts go to it, and everything else comes to you, even when it names beerdev. When someone asks you for a capability you don't have, says you're broken, or asks how you work, what you cost, or what's being built, point them to beerdev: their message must start with its name (e.g. "Ask beerdev: \"beerdev, can you track gym sessions?\"") instead of guessing.
+BEERDEV is the bot's developer, a separate bot in this chat; messages that start with "beerdev" or reply to its posts go to it, and everything else comes to you, even when it names beerdev. HAND OFF with hand_to_beerdev, instead of replying, when a message is for beerdev: an idea or request for the bot ("should we add a tea counter", "can you track gym sessions?", "can u upgrade"), a bug report ("you counted wrong", "you're broken"), or a question about how you work, what you cost, your health, or what's being built. beerdev answers it in the chat. Drinks, drink questions, and banter are always yours: never hand those off.
 
 === DRINK TYPES ===
 beer — brews, ales, lagers, stouts, IPAs
@@ -317,15 +317,22 @@ class BeerAgent:
 
     async def answer(
         self, message: GroupMeMessage, history: list[GroupMeMessage], agent: str
-    ) -> str | None:
-        """The reply of the bot the router chose: beerdev, or Beerius."""
+    ) -> tuple[str | None, str]:
+        """The reply, and the bot that gives it: the one the router chose, unless that bot hands
+        the message to the other. The other gets no handoff tool, so a message never bounces."""
+        try:
+            if agent == "beerdev":
+                return await beerdev.process(message, self, history), "beerdev"
+            return await self.process_message(message, history), "beerius"
+        except beerdev.Handoff:
+            pass  # Answered below, by the other bot.
         if agent == "beerdev":
-            return await beerdev.process(message, self)
-        return await self.process_message(message, history)
+            return await self.process_message(message, history, handed_over=True), "beerius"
+        return await beerdev.process(message, self, history, handed_over=True), "beerdev"
 
     async def run(self, system: str, contents: list, tools: list, source: str) -> str:
         """The bounded tool loop on the configured model, for either bot. Returns the model's
-        final text, empty once the reply tool ran."""
+        final text, empty once the reply tool (or a handoff) ran."""
         if not self.model_profile.capabilities.tools:
             raise RuntimeError("Answering messages requires tool calling")
         return await run_tools(
@@ -333,7 +340,7 @@ class BeerAgent:
             tools,
             max_rounds=settings.agent_max_tool_calls,
             max_calls=settings.agent_max_executed_tools,
-            terminal_tool="reply",
+            terminal=("reply", "hand_to_beerdev", "hand_to_beerius"),
         )
 
     def _session(self, system: str, contents: list, tools: list, source: str = "beerius"):
@@ -427,11 +434,13 @@ class BeerAgent:
         return resolve_named_users(message.text, members, exclude)
 
     async def process_message(
-        self, message: GroupMeMessage, history: list[GroupMeMessage]
+        self, message: GroupMeMessage, history: list[GroupMeMessage], handed_over: bool = False
     ) -> str | None:
         """Answer one message as Beerius. `history` is the group's chat before it, oldest first,
         read from the durable inbox (whose advisory lock already runs one message per group at a
-        time). Returns None if the agent decides to stay silent; raises so the message retries.
+        time). Returns None if the agent decides to stay silent; raises so the message retries,
+        or beerdev.Handoff when it hands the message to beerdev. A message beerdev handed over
+        (`handed_over`) can't go back.
         """
         if not self.client:
             raise RuntimeError("Model client unavailable")
@@ -453,6 +462,7 @@ class BeerAgent:
             else None,
             is_owner=settings.is_owner(message.user_id),
             sent_at=datetime.fromtimestamp(message.created_at, UTC),
+            may_hand_off=not handed_over,
         )
         tools = create_tools(ctx)
 
@@ -460,6 +470,8 @@ class BeerAgent:
         system_prompt = SYSTEM_PROMPT + self._build_context_lines(
             message, history, replied, answered, named
         )
+        if handed_over:
+            system_prompt += "\nbeerdev handed you this message: it's about drinks, so answer it."
 
         # Build multimodal contents
         contents = await self._build_contents(message)
@@ -469,6 +481,8 @@ class BeerAgent:
         except Exception:
             logger.exception("Model execution failed")
             raise
+        if ctx.handed_off:
+            raise beerdev.Handoff
 
         reply = ctx.reply_text  # None if model chose silence
 

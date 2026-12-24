@@ -200,8 +200,10 @@ request queue, recent errors, deploys, and costs, and it turns asks into shipped
 | 🚫 Vetoed: … | The owner stopped it, or it is being removed |
 
 1. **Talk to beerdev:** start a message with "beerdev", or reply to one of beerdev's posts.
-   Everything else goes to Beerius, which never sees beerdev's messages. beerdev answers from
-   live status, the request queue, deploys, and the docs, using only its own narrow tools. It
+   Everything else goes to Beerius, which hands beerdev ideas, bug reports, and questions about
+   the bot (and beerdev hands drink questions back). beerdev sees recent chat and answers from live
+   status, the request queue, deploys, the docs, this group's drink log, and model research, using
+   only its own narrow tools. It
    files requests as issues with no names or chat text, since this repository is public.
 2. **Build** (`beerdev-build.yml`): Claude Code builds the next `beerdev` issue, incidents first,
    then runs lint, the full suite (including the pipeline policy in `tests/test_policy.py`), and

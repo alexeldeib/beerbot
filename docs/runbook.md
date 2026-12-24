@@ -8,7 +8,7 @@ something looks wrong. Commands assume `gh` and `fly` are logged in as the owner
 | Piece | Runs on | What it does |
 |---|---|---|
 | **Beerius** (GroupMe bot `beerius`, group `beerbot` 112172155) | Fly app `beerbot-groupme` | Receives every message at `/callback?token=…`, logs drinks, answers questions |
-| **beerdev** (bot `beerdev`) | The same Fly app and process as Beerius | A peer bot. The router gives it messages that start with "beerdev" and replies to its posts; Beerius never sees those. It answers from live status, the request queue, deploys, and the docs, files requests, and steers them (owner only). It replies as the beerdev bot |
+| **beerdev** (bot `beerdev`) | The same Fly app and process as Beerius | A peer bot. The router gives it messages that start with "beerdev" and replies to its posts; Beerius never sees those. It sees the group's last ten messages, answers from live status, the request queue, deploys, the docs, this group's recent messages and drink log, and model research, files requests, and steers them (owner only). Each bot hands the other a message that's really theirs, once. It replies as the beerdev bot |
 | **beerdev digest** | GitHub Actions `beerdev.yml`, by hand only (the Monday post is off) | Posts the week's history line: shipped, declined, waiting on a human |
 | **beerdev build** | GitHub Actions `beerdev-build.yml`, started by chat asks, ops tickets, the lead (by hand), and the previous build | Claude Code implements the next `beerdev` issue (incidents first) and tests it; an independent reviewer approves anything beyond routine app code; then it merges, deploys, updates `CHANGELOG.md`, and tells the chat |
 | **beerdev lead** | GitHub Actions `beerdev-lead.yml`, by hand only (the weekly run is off) | Read-only review of code, incidents, and backlog; proposes up to three improvements |
@@ -65,7 +65,7 @@ beerdev's `implement` job.
 
 | Actor | Reads | Writes | Credentials |
 |---|---|---|---|
-| Fly app (Beerius and beerdev) | Webhooks, database, model, this repo's issues and runs | Database, both bots' posts, beerdev's issues and labels, workflow starts | `DATABASE_URL`, `GEMINI_API_KEY`, `GROUPME_WEBHOOK_SECRET`, `ADMIN_TOKEN`, `OPS_TOKEN` (to check it), `SMTP_*`, `BEERDEV_BOT_ID`, `BEERDEV_GITHUB_TOKEN` (Issues and Actions, this repo). Chat text reaches only each agent's own tools |
+| Fly app (Beerius and beerdev) | Webhooks, database, model (and Google Search through it), this repo's issues and runs | Database, both bots' posts, beerdev's issues and labels, workflow starts | `DATABASE_URL`, `GEMINI_API_KEY`, `GROUPME_WEBHOOK_SECRET`, `ADMIN_TOKEN`, `OPS_TOKEN` (to check it), `SMTP_*`, `BEERDEV_BOT_ID`, `BEERDEV_GITHUB_TOKEN` (Issues and Actions, this repo). Chat text reaches only each agent's own tools |
 | CI `test` | Repository | Nothing | `GITHUB_TOKEN` (contents: read) |
 | CI `deploy` | Repository | The Fly app | `FLY_API_TOKEN` (deploy token scoped to the app) |
 | beerdev digest | Issues | beerdev's history post, when run by hand | `BEERDEV_BOT_ID`, read-only `GITHUB_TOKEN` |
@@ -167,7 +167,7 @@ status, so checks never wake the database:
 | Anything else | Nothing | 🚨 page: "needs you" |
 | A deploy failed and CI rolled it back | Ticket for beerdev (fix forward) | No page |
 | Messages failed with code errors | Ticket per failure class for beerdev | No page |
-| Over budget, or a credential expiring within 30 days | Inbox ticket | No page |
+| Over budget, a credential expiring within 30 days, or the model's price changing within 30 days | Inbox ticket | No page |
 
 **Lifecycle:**
 - Each incident is one issue labeled `incident` and assigned to you. That's the record and the
@@ -186,7 +186,7 @@ status, so checks never wake the database:
   drains. After two deploy-failure tickets in a day, the next one goes to the inbox instead, so a
   fix that keeps failing to deploy can't loop.
 - Once a day (12:23 UTC, its own run) ops sweeps what needs the database: failure classes, spend,
-  and expiring credentials. Every 5-minute check also files a CI failure that was missed.
+  expiring credentials, and coming price changes for the configured model. Every 5-minute check also files a CI failure that was missed.
 - If ops stops checking for an hour (GitHub disables schedules after 60 days without commits),
   the app turns `ops.yml` back on and starts it. A workflow you disabled by hand stays off.
 
@@ -213,12 +213,16 @@ status, so checks never wake the database:
   stuck replies. Everything else runs without you.
 - **Asking:** anyone can ask in the chat ("beerdev what's queued?", "beerdev how does the zyn
   tracker count?", "beerdev any errors lately?"). A message that starts with "beerdev", or replies
-  to one of beerdev's posts, goes to beerdev, which answers in seconds, threaded. It uses tools for
-  allowlisted docs and behavior code, the issue queue, deploys, and live status:
+  to one of beerdev's posts, goes to beerdev, which answers in seconds, threaded. Beerius also
+  hands it ideas, bug reports, and questions about the bot ("should we add a tea counter", "can u
+  upgrade"), and beerdev hands drink questions back. It sees the group's last ten messages and uses
+  tools for allowlisted docs and behavior code, the issue queue, deploys, and live status:
   - recent failures, with exception type and code location but never message text
   - workers' last errors
   - deploys and ops runs, and ops incidents
   - spend
+  - this group's recent messages (within the three-day retention) and drink log, to check a count
+  - the Gemini models the key can use with our prices, and web search for model research
 
   It can't read raw logs, which can contain chat text; use `fly logs -a beerbot-groupme` for those.
 - **Steering:** in the chat, the owner (GroupMe id in Fly's `OWNER_USER_ID` secret) replies "veto"
@@ -240,7 +244,7 @@ roughly:
 | Item | Monthly | Notes |
 |---|---|---|
 | Gemini, Beerius | about $7.50 to $8 | About 10K input and 650 output tokens per message, over two model rounds. The system prompt and tool definitions (about 4.2K tokens a round) are cached implicitly at $0.075 per million instead of $1.50. Thinking is billed as output |
-| Gemini, beerdev answers | about $0.03 per question | 34K-token context: docs plus the behavior files |
+| Gemini, beerdev answers | about $0.05 per question | Docs, behavior files, and recent chat in context. A web search adds a grounded call (5,000 a month free, then $14 per 1,000) |
 | Gemini, build e2e tests | about $0.10 to $0.30 per build | Shown at the end of each live test run |
 | Fly | $3.69, plus about $0.15 | shared-cpu-1x, 256MB plus 256MB swap, always on in `iad`, plus a stopped standby's disk. IPs are free |
 | Neon | $0 expected | Free plan. The idle design keeps compute near 15 CU-hours a month |
@@ -266,8 +270,9 @@ roughly:
   all of `gemini-4-hydrogen`, `gemini-4-helium` (fastest, but it returned "high demand" 503s that
   day), and `gemini-3.8-flash` (slowest) passed 14/14. `gemini-3.5-flash-lite` passed the
   behaviors at about $1 a month instead of $8, but it doesn't think. Switch by changing
-  `llm_model`'s default in `src/beerbot/config.py` (or `fly secrets set LLM_MODEL=<model>` to try
-  one without a deploy).
+  `llm_model`'s default in `src/beerbot/config.py`; beerdev does this when asked ("beerdev switch to
+  <model>"). To try one without a deploy, `fly secrets set LLM_MODEL=<model>`, and unset it after:
+  a leftover secret overrides the default, so a later switch would silently do nothing.
 
 ## Troubleshooting
 
@@ -286,7 +291,8 @@ A completed message with no reply means the model chose silence, which is the no
 `curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "https://beerbot-groupme.fly.dev/admin/messages/outbox/<id>/retry?acknowledge_uncertain=true"`.
 
 **beerdev ignored a message.** beerdev only answers messages that start with "beerdev" or reply
-to one of its posts. Anything else goes to Beerius, which points capability asks to beerdev.
+to one of its posts, or Beerius hands it over. Anything else goes to Beerius, which hands ideas,
+bug reports, and questions about the bot to beerdev.
 
 **A beerdev build failed.** The issue has `beerdev-failed` and a link to the run. Reply "approve"
 to beerdev's message about it, or remove the label and run `gh workflow run beerdev-build.yml`.

@@ -33,8 +33,10 @@ class ToolContext:
     is_owner: bool = False  # From the sender's GroupMe id, never from the model.
     # When GroupMe received the message: a backlog still counts on the day it was sent.
     sent_at: datetime | None = None
+    may_hand_off: bool = False  # Offer hand_to_beerdev: never on a message beerdev handed over.
     tools_called: bool = field(default=False, init=False)
     reply_text: str | None = field(default=None, init=False)
+    handed_off: bool = field(default=False, init=False)  # hand_to_beerdev ran: beerdev answers.
 
 
 def _validate_user_id(ctx: ToolContext, user_id: str | None) -> str:
@@ -583,6 +585,12 @@ def create_tools(ctx: ToolContext) -> list[Callable]:
         ctx.reply_text = message
         return {"status": "queued"}
 
+    async def hand_to_beerdev() -> dict:
+        """This message is for beerdev (questions about the bot, its costs or health, feature or
+        bug requests, anything Beerius can't do). beerdev answers it, so don't reply."""
+        ctx.handed_off = True
+        return {"status": "beerdev answers it"}
+
     tools = [
         # Write tools
         log_drinks,
@@ -609,6 +617,8 @@ def create_tools(ctx: ToolContext) -> list[Callable]:
         # Meta tools
         reply,
     ]
+    if ctx.may_hand_off:
+        tools.append(hand_to_beerdev)
     return audit(tools, ctx)
 
 

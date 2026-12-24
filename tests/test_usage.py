@@ -1,6 +1,6 @@
 """Model usage: counting responses, list-price costs, flushing while awake, and budget reports."""
 
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 
 import httpx
@@ -54,6 +54,20 @@ def test_costs_follow_list_prices_including_the_2027_change():
     assert usage.cost("self-hosted", december, million, million, 0) is None
 
 
+def test_price_changes_are_the_ones_in_the_next_30_days(monkeypatch):
+    schedule = [
+        (date(2026, 1, 1), 1.0, 2.0, 0.1),
+        (date(2027, 1, 1), 2.0, 4.0, 0.2),
+        (date(2027, 6, 1), 3.0, 6.0, 0.3),
+    ]
+    monkeypatch.setitem(usage.PRICES, "test-model", schedule)
+    doubling = {"model": "test-model", "on": "2027-01-01", "input": 2.0, "output": 4.0}
+    assert usage.price_changes("test-model", date(2026, 12, 2)) == [doubling]  # 30 days out.
+    assert usage.price_changes("test-model", date(2026, 11, 30)) == []
+    assert usage.price_changes("test-model", date(2027, 1, 1)) == []  # In effect: no change.
+    assert usage.price_changes("self-hosted", date(2026, 12, 24)) == []
+
+
 async def test_message_tokens_are_written_even_when_the_message_fails(pg, monkeypatch):
     await setup(pg)
     agent = BeerAgent()
@@ -101,6 +115,10 @@ async def test_admin_usage_reports_the_month_against_budget(pg, monkeypatch):
     )
     monkeypatch.setattr(main.settings, "admin_token", "admin")
     monkeypatch.setattr(main.settings, "model_budget_usd", 1.0)
+    soon = datetime.now(UTC).date() + timedelta(days=10)  # The bot's model gets pricier.
+    schedule = [(date(2026, 1, 1), 1.0, 2.0, 0.1), (soon, 2.0, 4.0, 0.2)]
+    monkeypatch.setitem(usage.PRICES, "test-model", schedule)
+    monkeypatch.setattr(main.settings, "llm_model", "test-model")
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=main.app),
         base_url="https://test",
@@ -117,3 +135,6 @@ async def test_admin_usage_reports_the_month_against_budget(pg, monkeypatch):
     assert report["by_source"]["beerius"]["usd"] == pytest.approx(beerius, abs=0.01)
     assert report["usd"] == pytest.approx(beerius, abs=0.01)
     assert report["over_budget"] and report["unpriced_models"] == ["mystery-model"]
+    assert report["price_changes"] == [
+        {"model": "test-model", "on": soon.isoformat(), "input": 2.0, "output": 4.0}
+    ]

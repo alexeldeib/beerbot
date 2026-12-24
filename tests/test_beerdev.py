@@ -2,6 +2,8 @@
 
 import json
 import re
+from collections import Counter
+from datetime import date, datetime, time, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -10,6 +12,7 @@ import pytest
 
 from src.beerbot import beerdev, delivery
 from src.beerbot.agent import BeerAgent
+from src.beerbot.config import EASTERN
 from src.beerbot.groupme_client import DeliveryResult
 from src.beerbot.models import GroupMeMessage
 from tests.test_durable_delivery import setup
@@ -185,7 +188,8 @@ async def test_steer_only_does_what_the_owner_wrote(monkeypatch):
     ]
 
 
-async def test_file_request_files_once_and_starts_only_buildable_work(monkeypatch):
+async def test_file_request_files_once_and_starts_only_buildable_work(pg, monkeypatch):
+    await setup(pg)
     calls, started = [], []
     github(monkeypatch, ISSUES, calls)
     monkeypatch.setattr(beerdev, "dispatch", lambda workflow, every: started.append(workflow))
@@ -256,6 +260,128 @@ async def test_app_status_is_curated_and_json_safe(pg):
     assert "a private message" not in text and {"spend", "version"} <= status.keys()
 
 
+async def test_recent_messages_reads_this_groups_kept_chat(pg):
+    # The owner asked beerdev to check the messages behind a count; it couldn't see any.
+    await setup(pg)
+    await delivery.accept_message(msg("+2 beers", id="a1"))
+    await pg.execute(
+        """UPDATE message_inbox SET state='completed', reply=$1,
+           tool_results='[{"name": "log_drinks"}, {"name": "reply"}]' WHERE message_id='a1'""",
+        "+2🍺 for Pal. " + "!" * 300,
+    )
+    post = msg("+2🍺 for Pal.", id="a2", user="b").model_copy(
+        update={"sender_type": "bot", "name": "beerius"}
+    )
+    await delivery.accept_context(post, "beerius")
+    await delivery.accept_message(msg("expired", id="a3"))
+    await pg.execute("UPDATE message_inbox SET payload=NULL WHERE message_id='a3'")
+    await delivery.accept_message(
+        msg("another group", id="a4").model_copy(update={"group_id": "g2"})
+    )
+    await delivery.accept_message(msg("beerdev what happened?", id="m1"), "beerdev")  # This one.
+    _, tools = tools_for(message_id="m1")
+    found = (await tools["recent_messages"]())["messages"]
+    assert [(m["from"], m["text"], m["tools"]) for m in found] == [
+        ("Pal", "+2 beers", ["log_drinks", "reply"]),
+        ("beerius (bot)", "+2🍺 for Pal.", []),
+    ]
+    assert found[0]["agent"] == "beerius" and found[0]["state"] == "completed"
+    assert len(found[0]["reply"]) == 200 and found[1]["reply"] is None
+    assert re.fullmatch(r"\w{3} \w{3} \d\d \d\d:\d\d [AP]M", found[0]["at"])  # Eastern.
+    assert [m["text"] for m in (await tools["recent_messages"](limit=0))["messages"]] == [
+        "+2🍺 for Pal."
+    ]
+    rows = [(f"n{i}", msg("hi", id=f"n{i}").model_dump_json()) for i in range(55)]
+    await pg.executemany(
+        "INSERT INTO message_inbox(group_id,message_id,payload) VALUES('g1',$1,$2::jsonb)", rows
+    )
+    assert len((await tools["recent_messages"](limit=500))["messages"]) == 50
+
+
+async def test_drink_log_lists_a_days_entries_with_the_messages_that_logged_them(pg):
+    await setup(pg)
+    users = {}
+    for uid, name in [("pal", "Pal Smith"), ("pj", "Pal Jones"), ("kim", "Kim"), ("zed", "Zed")]:
+        users[uid] = await pg.fetchval(
+            "INSERT INTO users(groupme_user_id,name) VALUES($1,$2) RETURNING id", uid, name
+        )
+    for text, id in [("+2 beers", "d1"), ("+2 beers", "d2"), ("+1 wine", "d3")]:
+        await delivery.accept_message(msg(text, id=id))
+    await pg.execute("UPDATE message_inbox SET payload=NULL WHERE message_id='d3'")  # Expired.
+    today = datetime.now(EASTERN).date()
+    noon, yesterday = datetime.combine(today, time(12), EASTERN), today - timedelta(days=1)
+    entries = [
+        ("pal", "g1", 2, "beer", "d1", noon),
+        ("pal", "g1", 2, "beer", "d2", noon + timedelta(minutes=1)),  # Logged twice?
+        ("pal", "g1", 1, "wine", "d3", noon + timedelta(minutes=2)),
+        ("kim", "g1", 1, "cocktail", None, noon),
+        ("pj", "g1", 5, "beer", None, datetime.combine(yesterday, time(23, 30), EASTERN)),
+        ("zed", "g2", 9, "beer", None, noon),  # Another group's.
+    ]
+    await pg.executemany(
+        """INSERT INTO beers(user_id, group_id, quantity, drink_type, message_id, logged_at)
+           VALUES($1, $2, $3, $4, $5, $6)""",
+        [(users[uid], *rest) for uid, *rest in entries],
+    )
+    ctx = beerdev.Context("g1", "q1", False, "", sender_id="pal")
+    tools = {tool.__name__: tool for tool in beerdev.create_tools(ctx)}
+    log = await tools["drink_log"](person="pal smith")
+    assert (log["day"], log["total"], log["by_type"]) == (
+        today.isoformat(),
+        5,
+        {"beer": 4, "wine": 1},
+    )
+    assert [(e["quantity"], e.get("message"), e.get("message_id")) for e in log["entries"]] == [
+        (2, "Pal: +2 beers", None),
+        (2, "Pal: +2 beers", None),
+        (1, None, "d3"),  # Its text expired with the inbox's three days.
+    ]
+    assert log["entries"][0]["at"] == "12:00 PM" and log["entries"][0]["person"] == "Pal Smith"
+    assert (await tools["drink_log"](person="me"))["total"] == 5
+    assert (await tools["drink_log"](person="KIM"))["entries"][0]["message_id"] is None
+    assert (await tools["drink_log"]())["total"] == 6  # Everyone today, this group only.
+    assert (await tools["drink_log"](day=yesterday.isoformat()))["total"] == 5
+    for person, error in [("pal", "Several members match"), ("zed", "No member is named")]:
+        with pytest.raises(ValueError, match=error):
+            await tools["drink_log"](person=person)
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        await tools["drink_log"](day="Dec 24")
+
+
+async def test_file_request_never_names_a_member_because_issues_are_public(pg, monkeypatch):
+    await setup(pg)
+    calls = []
+    github(monkeypatch, ISSUES, calls)
+    monkeypatch.setattr(beerdev, "dispatch", lambda workflow, every: None)
+    for uid, name, group in [
+        ("a", "Aidan Murphy", "g1"),
+        ("w", "Will", "g1"),
+        ("j", "Jo", "g1"),
+        ("d", "The Dude", "g1"),
+        ("z", "Zed", "g2"),
+    ]:
+        user = await pg.fetchval(
+            "INSERT INTO users(groupme_user_id,name) VALUES($1,$2) RETURNING id", uid, name
+        )
+        await pg.execute("INSERT INTO beers(user_id, group_id) VALUES($1, $2)", user, group)
+    ctx = beerdev.Context("g1", "m7", False, "", sender_name="Kim Lee")
+    tools = {tool.__name__: tool for tool in beerdev.create_tools(ctx)}
+    for title, details in [
+        ("Track records for Aidan", "Asked in chat."),
+        ("Track records", "aidan murphy wants them."),
+        ("Track records", "Kim asked."),  # The sender, who never logged a drink here.
+        ("Track records", "Will asked for it."),  # A first name, capitalized as names are.
+    ]:
+        with pytest.raises(ValueError, match="rephrase without names"):
+            await tools["file_request"]("feature", title, details)
+    assert calls == []  # Nothing reached GitHub.
+    # Whole words of 3+ letters, never filler, only this group's members, and a first name only
+    # capitalized: "will" in ordinary text isn't Will.
+    details = "Users will see their best day. Jo, Aidans, and Zed."
+    result = await tools["file_request"]("feature", "Track the best day", details)
+    assert result["status"] == "filed"
+
+
 async def test_beerdev_answers_post_as_its_bot_in_the_thread(pg, monkeypatch):
     await setup(pg)
     agent = BeerAgent()
@@ -279,6 +405,105 @@ async def test_beerdev_answers_post_as_its_bot_in_the_thread(pg, monkeypatch):
     assert await delivery.execute_one(agent)
     history = agent.process_message.await_args.args[1]
     assert [(m.name, m.text) for m in history] == [("Pal", "beerdev what's our spend?")]
+
+
+def gemini_tools(monkeypatch) -> tuple[BeerAgent, dict]:
+    """beerdev's tools on a synthetic Gemini client, with the configured model pinned."""
+    from google import genai
+
+    agent = BeerAgent()
+    agent.client = genai.Client(api_key="synthetic")
+    monkeypatch.setattr(beerdev.settings, "llm_model", "gemini-3.6-flash")
+    ctx = beerdev.Context("g1", "m1", False, "")
+    return agent, {tool.__name__: tool for tool in beerdev.create_tools(ctx, agent)}
+
+
+async def test_models_lists_the_keys_text_models_with_their_prices(monkeypatch):
+    from google.genai import errors, types
+
+    listed = [
+        ("gemini-3.6-flash", "generateContent", "countTokens"),
+        ("gemini-4-hydrogen", "generateContent"),
+        ("gemini-9-flash", "generateContent"),  # Newer than the price table.
+        ("gemini-3.6-flash-preview-tts", "generateContent"),
+        ("gemini-3.6-flash-image", "generateContent"),
+        ("gemini-live-3.6-flash", "bidiGenerateContent", "generateContent"),
+        ("gemini-robotics-er-2", "generateContent"),
+        ("gemini-embedding-002", "embedContent"),
+        ("gemma-4-27b-it", "generateContent"),
+    ]
+
+    async def pages():
+        for name, *actions in listed:
+            yield types.Model(name=f"models/{name}", supported_actions=actions)
+
+    agent, tools = gemini_tools(monkeypatch)
+    agent.client.aio.models.list = AsyncMock(return_value=pages())
+    prices = {
+        "gemini-3.6-flash": [
+            (date(2026, 1, 1), 0.75, 3.75, 0.075),
+            (date(2027, 1, 1), 1.5, 7.5, 0.15),
+        ],
+        "gemini-4-hydrogen": [(date(2026, 1, 1), 1.5, 7.5, 0.075)],
+    }
+    monkeypatch.setattr(beerdev.usage, "PRICES", prices)
+    found = await tools["models"]()
+    flash = [["2026-01-01", 0.75, 3.75, 0.075], ["2027-01-01", 1.5, 7.5, 0.15]]  # It doubles.
+    assert found["configured"] == {"gemini-3.6-flash": flash}
+    assert found["available"] == {
+        "gemini-3.6-flash": flash,
+        "gemini-4-hydrogen": [["2026-01-01", 1.5, 7.5, 0.075]],
+        "gemini-9-flash": None,
+    }
+    assert found["unpriced"] == ["gemini-9-flash"]
+    agent.client.aio.models.list = AsyncMock(side_effect=errors.ServerError(503, {}))
+    with pytest.raises(ValueError, match="didn't list"):
+        await tools["models"]()
+    _, tools = tools_for()  # No Gemini client (another provider): an error to report.
+    with pytest.raises(ValueError, match="Gemini client"):
+        await tools["models"]()
+
+
+async def test_web_search_grounds_an_answer_counts_its_tokens_and_stops_for_the_day(monkeypatch):
+    from google.genai import types
+
+    redirect = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc"
+    grounding = types.GroundingMetadata(
+        grounding_chunks=[
+            types.GroundingChunk(web=types.GroundingChunkWeb(uri=redirect, title="ai.google.dev")),
+            types.GroundingChunk(),  # Not a web source.
+        ]
+    )
+    part = types.Part(text="gemini-3.8-flash costs $0.75 per 1M input tokens. " * 50)
+    answer = types.GenerateContentResponse(
+        candidates=[
+            types.Candidate(
+                content=types.Content(role="model", parts=[part]),
+                finish_reason="STOP",
+                grounding_metadata=grounding,
+            )
+        ],
+        usage_metadata=types.GenerateContentResponseUsageMetadata(
+            prompt_token_count=40, candidates_token_count=300
+        ),
+    )
+    agent, tools = gemini_tools(monkeypatch)
+    agent.client.aio.models.generate_content = AsyncMock(return_value=answer)
+    recorded = []
+    monkeypatch.setattr(beerdev.usage, "record", lambda *args: recorded.append(args))
+    monkeypatch.setattr(beerdev, "SEARCHES", Counter())
+    found = await tools["web_search"]("Gemini 3.8 Flash API price")
+    assert len(found["answer"]) == 1200
+    assert found["sources"] == [{"title": "ai.google.dev", "url": redirect}]
+    call = agent.client.aio.models.generate_content.call_args.kwargs
+    assert (call["model"], call["contents"]) == ("gemini-3.6-flash", "Gemini 3.8 Flash API price")
+    assert call["config"].tools[0].google_search is not None  # Grounded in Google Search.
+    assert recorded == [("beerdev", "gemini-3.6-flash", answer.usage_metadata)]
+    for _ in range(beerdev.SEARCHES_A_DAY - 1):
+        await tools["web_search"]("again")
+    with pytest.raises(ValueError, match="No searches left today"):
+        await tools["web_search"]("one too many")
+    assert agent.client.aio.models.generate_content.await_count == beerdev.SEARCHES_A_DAY
 
 
 def test_the_image_ships_every_doc_beerdev_can_read():
@@ -316,10 +541,111 @@ def answering(*turns):
     return agent
 
 
+async def test_beerdev_sees_the_recent_chat(pg):
+    # Sent its way by Beerius, a member asked beerdev about a chat it couldn't see.
+    await setup(pg)
+    asked = msg("beerius can you track single-day records?", id="h1")
+    pointed = GroupMeMessage(
+        id="h2",
+        group_id="g1",
+        user_id="b",
+        sender_id="b",
+        sender_type="bot",
+        name="beerius",
+        text='Ask beerdev: "beerdev, can you track single-day records?" ' + "!" * 300,
+        created_at=0,
+    )
+    for earlier in (asked, pointed):
+        await delivery.accept_context(earlier, "beerius")
+    await delivery.accept_message(msg("beerdev do that", id="q1"), "beerdev")
+    agent = answering([("reply", {"message": "On it."})])
+    assert await delivery.execute_one(agent)
+    system = agent.client.aio.models.generate_content.call_args.kwargs["config"].system_instruction
+    assert system.split("Recent chat (oldest first):\n")[1].splitlines() == [
+        "  [Pal]: beerius can you track single-day records?",
+        f"  [beerius (bot)]: {pointed.text[:200]}",
+    ]
+
+
+def offered(agent) -> list[tuple[set[str], str]]:
+    """Each model call's tool names and system prompt."""
+    calls = agent.client.aio.models.generate_content.call_args_list
+    return [
+        (
+            {d.name for d in call.kwargs["config"].tools[0].function_declarations},
+            call.kwargs["config"].system_instruction,
+        )
+        for call in calls
+    ]
+
+
+async def handed(pg, monkeypatch, message, agent: str, *turns):
+    """Run one message through execution and delivery. Returns the model agent, the usage
+    sources it recorded, the stored inbox row, and how the reply was sent."""
+    await setup(pg)
+    sources = []
+    monkeypatch.setattr(beerdev.usage, "record", lambda source, *_: sources.append(source))
+    monkeypatch.setattr(delivery.settings, "beerdev_bot_id", "beerdev-bot")
+    model = answering(*turns)
+    await delivery.accept_message(message, agent)
+    assert await delivery.execute_one(model)
+    row = await pg.fetchrow("SELECT agent, state, reply, tool_results FROM message_inbox")
+    sender = SimpleNamespace(deliver_message=AsyncMock(return_value=DeliveryResult("sent")))
+    assert await delivery.deliver_one(sender)
+    return model, sources, row, sender.deliver_message.await_args
+
+
+async def test_beerius_hands_messages_for_beerdev_over_and_beerdev_answers_as_itself(
+    pg, monkeypatch
+):
+    # "Should we add a tea counter", without "beerdev", got only 'Ask beerdev: "beerdev, …"'.
+    model, sources, row, sent = await handed(
+        pg,
+        monkeypatch,
+        msg("Should we add a tea counter", id="t1"),
+        "beerius",
+        [("hand_to_beerdev", {})],
+        [("hand_to_beerius", {})],  # Not offered: a message is handed over once.
+        [("reply", {"message": "🤓 A tea counter could log cups like drinks."})],
+    )
+    (beerius, _), (first, prompt), (again, _) = offered(model)
+    assert "hand_to_beerdev" in beerius and "hand_to_beerius" not in first | again
+    assert "Beerius handed you this message" in prompt
+    # Stored with the reply, so it posts as beerdev, threaded, and replies to it reach beerdev.
+    assert (row["agent"], row["state"]) == ("beerdev", "completed")
+    assert row["reply"] == "🤓 A tea counter could log cups like drinks."
+    assert [tool["name"] for tool in json.loads(row["tool_results"])] == [
+        "hand_to_beerdev",
+        "reply",
+    ]
+    assert sent.kwargs == {"group_id": "g1", "bot_id": "beerdev-bot", "reply_to": "t1"}
+    assert sources == ["beerius", "beerdev", "beerdev"]
+
+
+async def test_beerdev_hands_drink_questions_to_beerius(pg, monkeypatch):
+    # "Beerdev what was my single day record?" got "I don't track drinks… use !mystats".
+    model, sources, row, sent = await handed(
+        pg,
+        monkeypatch,
+        msg("Beerdev what was my single day record?", id="r1"),
+        "beerdev",
+        [("hand_to_beerius", {})],
+        [("get_daily_records", {})],
+        [("reply", {"message": "Your record: 9🍺 in one day."})],
+    )
+    (beerdev_tools, _), (first, prompt), _ = offered(model)
+    assert "hand_to_beerius" in beerdev_tools and "hand_to_beerdev" not in first
+    assert "beerdev handed you this message" in prompt
+    assert (row["agent"], row["reply"]) == ("beerius", "Your record: 9🍺 in one day.")
+    assert sent.args == ("Your record: 9🍺 in one day.",) and sent.kwargs == {"group_id": "g1"}
+    assert sources == ["beerdev", "beerius", "beerius"]
+
+
 QUEUED = "💡 Queued: Track naps (https://github.com/alexeldeib/beerbot/issues/{}). I'll post when it ships."
 
 
-async def test_a_filed_request_keeps_its_confirmation(monkeypatch):
+async def test_a_filed_request_keeps_its_confirmation(pg, monkeypatch):
+    await setup(pg)
     github(monkeypatch, ISSUES, [])
     monkeypatch.setattr(beerdev, "dispatch", lambda workflow, every: None)
     agent = answering(

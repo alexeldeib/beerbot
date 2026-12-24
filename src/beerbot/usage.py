@@ -116,6 +116,15 @@ def cost(model: str, day: date, input_tokens: int, output_tokens: int, cached: i
     return (billed_input + output_tokens * per_output) / 1_000_000
 
 
+def price_changes(model: str, today: date, days: int = 30) -> list[dict]:
+    """The model's list-price changes in the next `days` days, which ops files for the owner."""
+    return [
+        {"model": model, "on": start.isoformat(), "input": per_input, "output": per_output}
+        for start, per_input, per_output, _ in PRICES.get(model, [])
+        if today < start <= today + timedelta(days=days)
+    ]
+
+
 async def report(conn) -> dict:
     """This month by source, last month's total, and this month's projection against budget."""
     today = datetime.now(UTC).date()
@@ -155,6 +164,8 @@ async def report(conn) -> dict:
         "by_source": {name: t | {"usd": round(t["usd"], 2)} for name, t in by_source.items()},
         "unpriced_models": sorted(unpriced),
         "prices": "Gemini list prices (usage.PRICES); gemini-3.6 and 3.8 Flash double on 2027-01-01",
+        # The bot's model only: ops files one inbox issue for each.
+        "price_changes": price_changes(settings.llm_model, today),
     }
 
 

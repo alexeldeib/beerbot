@@ -8,6 +8,7 @@ import json
 import re
 import time
 import os
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -67,6 +68,33 @@ async def chat(pg):
 
     send.echo = echo
     return send
+
+
+@pytest.fixture
+def github(monkeypatch):
+    """beerdev's GitHub, faked: nothing queued or deployed, and new issues are taken. Returns the
+    writes it got, so no scenario files a real issue or starts a real build."""
+    from src.beerbot.agent import settings
+
+    writes = []
+
+    def respond(request):
+        if request.method == "GET":
+            runs = request.url.path.endswith("/runs")
+            return httpx.Response(200, json={"workflow_runs": []} if runs else [])
+        writes.append((request.method, request.url.path))
+        return httpx.Response(201, json={"number": 77})
+
+    monkeypatch.setattr(settings, "github_token", "t")
+    monkeypatch.setattr(beerdev, "dispatch", lambda workflow, every: True)
+    monkeypatch.setattr(
+        beerdev,
+        "_github",
+        lambda: httpx.AsyncClient(
+            base_url="https://api.github.com", transport=httpx.MockTransport(respond)
+        ),
+    )
+    return writes
 
 
 async def test_logs_a_beer_and_answers_stats(chat, pg):
@@ -136,6 +164,49 @@ async def test_beerdev_answers_spend_and_health_from_live_status(chat, pg):
     assert reply and "$" in reply, reply  # Answered, not filed for a human.
 
 
+async def test_beerdev_researches_a_model_upgrade_and_files_nothing_for_a_question(
+    chat, pg, github
+):
+    # The owner wants beerdev to research upgrades: the key's models, their prices, the web.
+    reply = await chat("beerdev what's the best Gemini model we could switch to?")
+    rows = await pg.fetch("SELECT agent, tool_results FROM message_inbox ORDER BY id DESC LIMIT 1")
+    assert rows[0]["agent"] == "beerdev" and "models" in tools_called(rows)
+    assert reply and "gemini" in reply.lower(), reply  # It names a model.
+    assert ("POST", "/repos/alexeldeib/beerbot/issues") not in github  # A question: answered.
+
+
+async def test_beerdev_checks_a_count_against_the_drink_log(chat, pg, github):
+    # Asked to check an 18-drink day for an overcount, beerdev could see neither the messages
+    # nor the drinks. Here a correction ("I mean 2 total") was logged as two more beers.
+    alice = await pg.fetchval(
+        "INSERT INTO users(groupme_user_id,name) VALUES('alice','Alice') RETURNING id"
+    )
+    for n, (text, beers) in enumerate([("+1 beer", 1), ("+2 beers", 2), ("I mean 2 total", 2)]):
+        said = GroupMeMessage(
+            id=f"seed-{n}",
+            group_id="g1",
+            user_id="alice",
+            sender_id="alice",
+            sender_type="user",
+            name="Alice",
+            text=text,
+            created_at=int(time.time()),
+        )
+        await accept_context(said, "beerius")  # Handled already.
+        await pg.execute(
+            """INSERT INTO beers(user_id, group_id, quantity, drink_type, message_id, logged_at)
+               VALUES($1, 'g1', $2, 'beer', $3, $4)""",
+            alice,
+            beers,
+            said.id,
+            datetime.now(UTC) - timedelta(seconds=30 - n),
+        )
+    reply = await chat("beerdev did we overcount alice's drinks today?", sender="boss")
+    rows = await pg.fetch("SELECT agent, tool_results FROM message_inbox ORDER BY id DESC LIMIT 1")
+    assert rows[0]["agent"] == "beerdev" and "drink_log" in tools_called(rows)
+    assert reply and re.search(r"\d", reply), reply  # It gives a count.
+
+
 async def test_beerdev_files_requests_and_only_the_owner_steers(chat, pg, monkeypatch):
     from src.beerbot.agent import settings
 
@@ -203,10 +274,39 @@ async def test_a_drink_that_thanks_beerdev_is_still_logged(chat, pg):
     assert await pg.fetchval("SELECT SUM(quantity) FROM beers WHERE drink_type='beer'") == 1
 
 
-async def test_beerius_points_capability_asks_to_beerdev(chat, pg):
+async def test_beerius_hands_capability_asks_to_beerdev(chat, pg, github):
+    # Beerius used to only point people to beerdev ('Ask beerdev: "beerdev, …"').
     reply = await chat("Beerius can you track our gym sessions too?")
-    assert reply and "beerdev" in reply.lower(), reply
+    rows = await pg.fetch("SELECT agent, tool_results FROM message_inbox ORDER BY id DESC LIMIT 1")
+    assert rows[0]["agent"] == "beerdev" and "hand_to_beerdev" in tools_called(rows)
+    assert reply, reply  # beerdev answered, as itself.
     assert await pg.fetchval("SELECT COUNT(*) FROM beers") == 0
+
+
+async def test_an_idea_for_the_bot_without_beerdevs_name_reaches_beerdev(chat, pg, github):
+    # "Should we add a tea counter" went to Beerius, which only said 'Ask beerdev: …'.
+    reply = await chat("Should we add a tea counter", sender="boss")
+    rows = await pg.fetch("SELECT agent, tool_results FROM message_inbox ORDER BY id DESC LIMIT 1")
+    assert rows[0]["agent"] == "beerdev" and "hand_to_beerdev" in tools_called(rows)
+    assert reply, reply  # beerdev filed it or answered.
+    assert await pg.fetchval("SELECT COUNT(*) FROM beers") == 0
+
+
+async def test_beerdev_hands_drink_stats_to_beerius(chat, pg, github):
+    # Asked by name for a single-day record, beerdev replied "I don't track drinks".
+    alice = await pg.fetchval(
+        "INSERT INTO users(groupme_user_id,name) VALUES('alice','Alice') RETURNING id"
+    )
+    await pg.execute(
+        """INSERT INTO beers(user_id, group_id, quantity, drink_type, logged_at)
+           VALUES ($1, 'g1', 9, 'beer', now() - interval '20 days'),
+                  ($1, 'g1', 2, 'beer', now() - interval '3 days')""",
+        alice,
+    )
+    reply = await chat("Beerdev what was my single day record?")
+    rows = await pg.fetch("SELECT agent, tool_results FROM message_inbox ORDER BY id DESC LIMIT 1")
+    assert rows[0]["agent"] == "beerius" and "hand_to_beerius" in tools_called(rows)
+    assert reply and "9" in reply, reply
 
 
 async def test_names_in_text_log_for_the_named_member_without_an_at_tag(chat, pg):
