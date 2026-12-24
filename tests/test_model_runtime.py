@@ -170,7 +170,7 @@ async def test_invalid_arguments_run_nothing_and_go_back_to_the_model(arguments,
         ]
     )
     tools = [count_drinks, reply]
-    assert await run_tools(session, tools, max_rounds=3, terminal_tool="reply") == ""
+    assert await run_tools(session, tools, max_rounds=3, terminal=("reply",)) == ""
     assert executed == ["fixed"]  # Nothing from the invalid batch ran, including its reply.
     first_results = session.add_results.call_args_list[0].args[1]
     assert len(first_results) == 2 and all(problem in r["error"] for r in first_results)
@@ -182,11 +182,19 @@ async def test_budget_and_terminal_reply():
 
     session = MagicMock()
     session.next_turn = AsyncMock(return_value=Turn([Call("1", "reply", {"message": "hello"})]))
-    assert await run_tools(session, [reply], max_rounds=1, terminal_tool="reply") == ""
+    assert await run_tools(session, [reply], max_rounds=1, terminal=("reply",)) == ""
     with pytest.raises(ToolBudgetExceeded):
         await run_tools(session, [reply], max_rounds=1)
     with pytest.raises(ToolBudgetExceeded):
         await run_tools(session, [reply], max_rounds=1, max_calls=0)
+
+    async def hand_off() -> dict:
+        return {"status": "the other bot answers"}
+
+    session.next_turn = AsyncMock(return_value=Turn([Call("2", "hand_off", {})]))
+    tools, terminal = [reply, hand_off], ("reply", "hand_off")
+    assert await run_tools(session, tools, max_rounds=3, terminal=terminal) == ""
+    assert session.next_turn.await_count == 1  # A handoff ends the turn like a reply.
 
 
 @pytest.mark.parametrize("max_rounds,max_calls", [(2, 20), (5, 1)])
@@ -209,7 +217,7 @@ async def test_exhausted_budget_gets_one_reply_only_turn(max_rounds, max_calls):
         ]
     )
     tools = [lookup, reply]
-    kwargs = {"max_rounds": max_rounds, "max_calls": max_calls, "terminal_tool": "reply"}
+    kwargs = {"max_rounds": max_rounds, "max_calls": max_calls, "terminal": ("reply",)}
     assert await run_tools(session, tools, **kwargs) == ""
     assert replies == ["Best I can do"]
     assert session.next_turn.call_args_list[-1].kwargs == {"only": "reply"}
@@ -217,7 +225,7 @@ async def test_exhausted_budget_gets_one_reply_only_turn(max_rounds, max_calls):
     lookups = [Turn([Call(str(i), "lookup", {})]) for i in (5, 6)]
     session.next_turn = AsyncMock(side_effect=lookups + [Turn([], "no tool call")])
     with pytest.raises(ToolBudgetExceeded):
-        await run_tools(session, tools, max_rounds=2, terminal_tool="reply")
+        await run_tools(session, tools, max_rounds=2, terminal=("reply",))
 
 
 async def test_forced_reply_reaches_both_providers():

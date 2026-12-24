@@ -465,6 +465,80 @@ async def test_beerdev_sees_the_recent_chat(pg):
     ]
 
 
+def offered(agent) -> list[tuple[set[str], str]]:
+    """Each model call's tool names and system prompt."""
+    calls = agent.client.aio.models.generate_content.call_args_list
+    return [
+        (
+            {d.name for d in call.kwargs["config"].tools[0].function_declarations},
+            call.kwargs["config"].system_instruction,
+        )
+        for call in calls
+    ]
+
+
+async def handed(pg, monkeypatch, message, agent: str, *turns):
+    """Run one message through execution and delivery. Returns the model agent, the usage
+    sources it recorded, the stored inbox row, and how the reply was sent."""
+    await setup(pg)
+    sources = []
+    monkeypatch.setattr(beerdev.usage, "record", lambda source, *_: sources.append(source))
+    monkeypatch.setattr(delivery.settings, "beerdev_bot_id", "beerdev-bot")
+    model = answering(*turns)
+    await delivery.accept_message(message, agent)
+    assert await delivery.execute_one(model)
+    row = await pg.fetchrow("SELECT agent, state, reply, tool_results FROM message_inbox")
+    sender = SimpleNamespace(deliver_message=AsyncMock(return_value=DeliveryResult("sent")))
+    assert await delivery.deliver_one(sender)
+    return model, sources, row, sender.deliver_message.await_args
+
+
+async def test_beerius_hands_messages_for_beerdev_over_and_beerdev_answers_as_itself(
+    pg, monkeypatch
+):
+    # "Should we add a tea counter", without "beerdev", got only 'Ask beerdev: "beerdev, …"'.
+    model, sources, row, sent = await handed(
+        pg,
+        monkeypatch,
+        msg("Should we add a tea counter", id="t1"),
+        "beerius",
+        [("hand_to_beerdev", {})],
+        [("hand_to_beerius", {})],  # Not offered: a message is handed over once.
+        [("reply", {"message": "🤓 A tea counter could log cups like drinks."})],
+    )
+    (beerius, _), (first, prompt), (again, _) = offered(model)
+    assert "hand_to_beerdev" in beerius and "hand_to_beerius" not in first | again
+    assert "Beerius handed you this message" in prompt
+    # Stored with the reply, so it posts as beerdev, threaded, and replies to it reach beerdev.
+    assert (row["agent"], row["state"]) == ("beerdev", "completed")
+    assert row["reply"] == "🤓 A tea counter could log cups like drinks."
+    assert [tool["name"] for tool in json.loads(row["tool_results"])] == [
+        "hand_to_beerdev",
+        "reply",
+    ]
+    assert sent.kwargs == {"group_id": "g1", "bot_id": "beerdev-bot", "reply_to": "t1"}
+    assert sources == ["beerius", "beerdev", "beerdev"]
+
+
+async def test_beerdev_hands_drink_questions_to_beerius(pg, monkeypatch):
+    # "Beerdev what was my single day record?" got "I don't track drinks… use !mystats".
+    model, sources, row, sent = await handed(
+        pg,
+        monkeypatch,
+        msg("Beerdev what was my single day record?", id="r1"),
+        "beerdev",
+        [("hand_to_beerius", {})],
+        [("get_daily_records", {})],
+        [("reply", {"message": "Your record: 9🍺 in one day."})],
+    )
+    (beerdev_tools, _), (first, prompt), _ = offered(model)
+    assert "hand_to_beerius" in beerdev_tools and "hand_to_beerdev" not in first
+    assert "beerdev handed you this message" in prompt
+    assert (row["agent"], row["reply"]) == ("beerius", "Your record: 9🍺 in one day.")
+    assert sent.args == ("Your record: 9🍺 in one day.",) and sent.kwargs == {"group_id": "g1"}
+    assert sources == ["beerdev", "beerius", "beerius"]
+
+
 QUEUED = "💡 Queued: Track naps (https://github.com/alexeldeib/beerbot/issues/{}). I'll post when it ships."
 
 

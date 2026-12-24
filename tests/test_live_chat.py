@@ -263,10 +263,39 @@ async def test_a_drink_that_thanks_beerdev_is_still_logged(chat, pg):
     assert await pg.fetchval("SELECT SUM(quantity) FROM beers WHERE drink_type='beer'") == 1
 
 
-async def test_beerius_points_capability_asks_to_beerdev(chat, pg):
+async def test_beerius_hands_capability_asks_to_beerdev(chat, pg, github):
+    # Beerius used to only point people to beerdev ('Ask beerdev: "beerdev, …"').
     reply = await chat("Beerius can you track our gym sessions too?")
-    assert reply and "beerdev" in reply.lower(), reply
+    rows = await pg.fetch("SELECT agent, tool_results FROM message_inbox ORDER BY id DESC LIMIT 1")
+    assert rows[0]["agent"] == "beerdev" and "hand_to_beerdev" in tools_called(rows)
+    assert reply, reply  # beerdev answered, as itself.
     assert await pg.fetchval("SELECT COUNT(*) FROM beers") == 0
+
+
+async def test_an_idea_for_the_bot_without_beerdevs_name_reaches_beerdev(chat, pg, github):
+    # "Should we add a tea counter" went to Beerius, which only said 'Ask beerdev: …'.
+    reply = await chat("Should we add a tea counter", sender="boss")
+    rows = await pg.fetch("SELECT agent, tool_results FROM message_inbox ORDER BY id DESC LIMIT 1")
+    assert rows[0]["agent"] == "beerdev" and "hand_to_beerdev" in tools_called(rows)
+    assert reply, reply  # beerdev filed it or answered.
+    assert await pg.fetchval("SELECT COUNT(*) FROM beers") == 0
+
+
+async def test_beerdev_hands_drink_stats_to_beerius(chat, pg, github):
+    # Asked by name for a single-day record, beerdev replied "I don't track drinks".
+    alice = await pg.fetchval(
+        "INSERT INTO users(groupme_user_id,name) VALUES('alice','Alice') RETURNING id"
+    )
+    await pg.execute(
+        """INSERT INTO beers(user_id, group_id, quantity, drink_type, logged_at)
+           VALUES ($1, 'g1', 9, 'beer', now() - interval '20 days'),
+                  ($1, 'g1', 2, 'beer', now() - interval '3 days')""",
+        alice,
+    )
+    reply = await chat("Beerdev what was my single day record?")
+    rows = await pg.fetch("SELECT agent, tool_results FROM message_inbox ORDER BY id DESC LIMIT 1")
+    assert rows[0]["agent"] == "beerius" and "hand_to_beerius" in tools_called(rows)
+    assert reply and "9" in reply, reply
 
 
 async def test_names_in_text_log_for_the_named_member_without_an_at_tag(chat, pg):

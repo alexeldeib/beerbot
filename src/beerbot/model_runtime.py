@@ -82,8 +82,10 @@ async def run_tools(
     *,
     max_rounds: int,
     max_calls: int = 20,
-    terminal_tool: str | None = None,
+    terminal: tuple[str, ...] = (),
 ) -> str:
+    """Run the model's tool calls until it answers in text or a `terminal` tool (a reply, a
+    handoff) runs. Out of budget, one last turn may call only the first terminal tool."""
     registry = {tool.__name__: tool for tool in tools}
     validators = {name: argument_model(tool) for name, tool in registry.items()}
     count = 0
@@ -120,13 +122,13 @@ async def run_tools(
             ]
         count += len(turn.calls)
         session.add_results(turn, results)
-        if not errors and terminal_tool and any(c.name == terminal_tool for c in turn.calls):
+        if not errors and any(c.name in terminal for c in turn.calls):
             return ""
-    if terminal_tool:
+    if terminal:
         # Out of budget: one last turn that may only reply, so a sender is never silently ignored.
-        turn = await session.next_turn(only=terminal_tool)
+        turn = await session.next_turn(only=terminal[0])
         for call in turn.calls:
-            if call.name == terminal_tool:
+            if call.name == terminal[0]:
                 await registry[call.name](
                     **validate_arguments(validators[call.name], call.arguments)
                 )

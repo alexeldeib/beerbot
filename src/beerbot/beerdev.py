@@ -7,7 +7,7 @@ has its own prompt and only these tools:
 - read this group's recent messages and drink log (never another group's)
 - file a request (never one that names a member: issues are public)
 - steer one (owner only, by GroupMe sender id and the owner's own words)
-- reply
+- reply, or hand a message about drinks to Beerius (Beerius hands beerdev its messages too)
 
 Its replies post as the beerdev bot. It can't change drinks or other data, call admin endpoints, or
 run code. Chat text reaches only these tools.
@@ -67,8 +67,8 @@ ACTION_WORDS = {
 FILLER = {"the", "and", "for", "that", "this", "with", "one", "bot", "pls", "please", "beerdev"}
 
 PROMPT = """You are beerdev, the developer behind Beerius, the drink-tracking bot in this GroupMe
-group. People reach you by starting a message with "beerdev" or by replying to your posts; Beerius
-gets everything else, drinks included.
+group. People reach you by starting a message with "beerdev" or by replying to your posts, and
+Beerius hands you the rest of what's meant for you; Beerius gets everything else, drinks included.
 
 What you do:
 - Answer questions about the bot: how it works, what it costs, its health and recent errors,
@@ -83,6 +83,9 @@ What you do:
   logged each ("did it overcount John's 18?"). Answer from them; if the bot got it wrong, say how
   and file a bug.
 - Veto or approve requests with steer, for the owner only.
+- Drinks are Beerius's: when a message wants drinks logged or corrected, or asks for drink stats
+  or records ("what was my single day record?"), call hand_to_beerius instead of replying, and
+  Beerius answers it. Checking whether the bot counted right is yours.
 
 The recent chat in your context is what the group said before this message, both bots included.
 Use it for follow-ups ("fix this", "can u upgrade") and when Beerius pointed someone your way.
@@ -108,9 +111,11 @@ class Context:
     replied_text: str = ""  # The line this message replies to (beerdev's lines link issues).
     sender_id: str = ""  # drink_log's "me".
     sender_name: str = ""  # Never in an issue, like every member's name.
+    may_hand_off: bool = False  # Offer hand_to_beerius: never on a message Beerius handed over.
     reply_text: str | None = field(default=None, init=False)
     filed: bool = field(default=False, init=False)  # file_request succeeded this turn.
     links: set[str] = field(default_factory=set, init=False)  # Issue links tools returned.
+    handed_off: bool = field(default=False, init=False)  # hand_to_beerius ran: Beerius answers.
 
 
 # An issue or PR of this repository, as beerdev links them.
@@ -143,10 +148,15 @@ def _plain(value: object) -> object:
     return json.loads(json.dumps(value, default=str))
 
 
+class Handoff(Exception):
+    """Raised by the bot the router chose when it hands the message to the other bot, which
+    answers it instead (BeerAgent.answer)."""
+
+
 async def addressed(message: GroupMeMessage) -> bool:
     """The router: beerdev's when the message opens by addressing it ("beerdev, what's queued?",
     "@beerdev help") or replies to one of beerdev's own posts. Everything else is Beerius's, even
-    when it names beerdev ("+1 🍺 thanks beerdev")."""
+    when it names beerdev ("+1 🍺 thanks beerdev"). Either bot may then hand it to the other."""
     if ADDRESSED.match(message.text or ""):
         return True
     if not message.reply_id:
@@ -568,8 +578,14 @@ def create_tools(ctx: Context) -> list:
         ctx.reply_text = message
         return {"status": "queued"}
 
+    async def hand_to_beerius() -> dict:
+        """This message is about logging drinks or drink stats: Beerius answers it, so don't
+        reply."""
+        ctx.handed_off = True
+        return {"status": "Beerius answers it"}
+
     tools = [app_status, request_queue, deploys, read_doc, recent_messages, drink_log]
-    tools += [file_request, steer, reply]
+    tools += [file_request, steer, reply] + ([hand_to_beerius] if ctx.may_hand_off else [])
     return [_citing(tool, ctx) for tool in tools]
 
 
@@ -586,11 +602,15 @@ def _citing(tool, ctx: Context):
 
 
 async def process(
-    message: GroupMeMessage, beerius, history: Sequence[GroupMeMessage] = ()
+    message: GroupMeMessage,
+    beerius,
+    history: Sequence[GroupMeMessage] = (),
+    handed_over: bool = False,
 ) -> str | None:
     """Run beerdev on a message routed to it, with the chat before it (`history`, oldest first,
-    as delivery reads it for Beerius). Returns its reply, which posts as the beerdev bot. Uses
-    Beerius's model client; usage is recorded as source "beerdev"."""
+    as delivery reads it for Beerius). Returns its reply, which posts as the beerdev bot, or
+    raises Handoff when it hands the message to Beerius. A message Beerius handed over
+    (`handed_over`) can't go back. Uses Beerius's model client; usage is recorded as "beerdev"."""
     if not beerius.client:
         raise RuntimeError("Model client unavailable")
     ctx = Context(
@@ -601,6 +621,7 @@ async def process(
         replied_text=await replied_text(message),
         sender_id=message.user_id,
         sender_name=message.name,
+        may_hand_off=not handed_over,
     )
     tools = audit(create_tools(ctx))
     now = datetime.now(EASTERN)
@@ -610,6 +631,8 @@ async def process(
         f"Current time: {now:%A, %B %d, %Y %I:%M %p} ET",
         f"Sender: {message.name}{' (the owner)' if ctx.is_owner else ''}",
     ]
+    if handed_over:
+        lines.append("Beerius handed you this message: it's yours to answer, without your name.")
     if ctx.replied_text:
         lines.append(f"Replying to: {ctx.replied_text[:300]}")
     if chat := [previous for previous in history if previous.text]:
@@ -619,5 +642,7 @@ async def process(
             for m in chat
         ]
     text = await beerius.run("\n".join(lines), [ctx.text or "(no text)"], tools, "beerdev")
+    if ctx.handed_off:
+        raise Handoff
     # Answered in plain text: still an answer. Never a claim no tool backed.
     return checked(ctx.reply_text or text.strip() or None, ctx)

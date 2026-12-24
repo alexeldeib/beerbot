@@ -314,16 +314,20 @@ async def execute_one(agent) -> bool:
                             )
                         ]
                         with bind_execution(conn) as scope:
-                            reply = await agent.answer(message, history, row["agent"])
+                            reply, bot = await agent.answer(message, history, row["agent"])
                             if scope.failed:
                                 raise RuntimeError("Tool execution failed")
                             trace = json.dumps(scope.tools)
+                        # The bot that answered, which may be the one the router's choice handed
+                        # the message to: its reply posts as that bot (deliver_one).
                         await conn.execute(
                             """UPDATE message_inbox SET state='completed', completed_at=NOW(),
-                               reply=$2,tool_results=$3::jsonb,error_code=NULL WHERE id=$1""",
+                               reply=$2,tool_results=$3::jsonb,error_code=NULL,agent=$4
+                               WHERE id=$1""",
                             row["id"],
                             reply,
                             trace,
+                            bot,
                         )
                         finished = True
                         if reply:
