@@ -235,14 +235,18 @@ def filed(message_id: str, kind: str, issues: list[dict]) -> dict | None:
 def name_in(text: str, names: Sequence[str]) -> str | None:
     """The first of these names `text` holds, as whole words and ignoring case: a full name, or a
     first name of 3+ letters. Issues are public, so file_request refuses text that names people."""
-    # ponytail: a first name that is also a word ("Will", "Mark") refuses ordinary text too, until
-    # the model rephrases; only filler words ("The" of "The Dude") are skipped.
+    # A full name matches in any case; a first name only capitalized, as names are written, so
+    # "users will see" passes for a member named Will. ponytail: misses a lowercase first name,
+    # and still refuses a capitalized one that starts a sentence ("Will this…") until rephrased.
     for name in names:
         words = name.split()
-        for candidate in ([name] if len(words) > 1 else []) + words[:1]:
-            if len(candidate) >= 3 and candidate.casefold() not in FILLER:
-                if re.search(rf"(?<!\w){re.escape(candidate)}(?!\w)", text, re.IGNORECASE):
-                    return candidate
+        if len(words) > 1 and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", text, re.IGNORECASE):
+            return name
+        first = words[0] if words else ""
+        if len(first) < 3 or first.casefold() in FILLER:
+            continue
+        if re.search(rf"(?<!\w){re.escape(first[:1].upper() + first[1:])}(?!\w)", text):
+            return first
     return None
 
 

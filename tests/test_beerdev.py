@@ -370,13 +370,15 @@ async def test_file_request_never_names_a_member_because_issues_are_public(pg, m
         ("Track records for Aidan", "Asked in chat."),
         ("Track records", "aidan murphy wants them."),
         ("Track records", "Kim asked."),  # The sender, who never logged a drink here.
-        ("Track records", "Users will see their best day."),  # ponytail: Will is a member.
+        ("Track records", "Will asked for it."),  # A first name, capitalized as names are.
     ]:
         with pytest.raises(ValueError, match="rephrase without names"):
             await tools["file_request"]("feature", title, details)
     assert calls == []  # Nothing reached GitHub.
-    # Whole words of 3+ letters, never filler, and only this group's members.
-    result = await tools["file_request"]("feature", "Track the best day", "Jo, Aidans, and Zed.")
+    # Whole words of 3+ letters, never filler, only this group's members, and a first name only
+    # capitalized: "will" in ordinary text isn't Will.
+    details = "Users will see their best day. Jo, Aidans, and Zed."
+    result = await tools["file_request"]("feature", "Track the best day", details)
     assert result["status"] == "filed"
 
 
