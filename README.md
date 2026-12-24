@@ -87,7 +87,7 @@ Track drinks with your friends, compete on leaderboards, and let AI detect what 
 - **Python 3.11+** with type hints
 - **FastAPI** for async webhook handling
 - **asyncpg** for PostgreSQL with connection pooling
-- **Configurable LLM endpoint** (Google Gemini 3.6 Flash by default)
+- **Configurable LLM endpoint** (Google Gemini 4 Hydrogen by default)
 - **GroupMe Bot API** for messaging
 - **Pydantic v2** for validation
 - **Fly.io** for hosting

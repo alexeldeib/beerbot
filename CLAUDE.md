@@ -5,7 +5,7 @@ GroupMe bot that tracks alcoholic drink consumption (beer, wine, cocktails, hard
 ## Tech Stack
 
 - **Python 3.11+** with FastAPI, asyncpg, Pydantic v2
-- **Explicit model loop** with Google Gemini 3.6 Flash by default and OpenAI-compatible adapters
+- **Explicit model loop** with Google Gemini 4 Hydrogen by default and OpenAI-compatible adapters
 - **PostgreSQL** with async connection pooling
 - **uv** for dependency management
 - **Fly.io** for deployment
@@ -110,7 +110,7 @@ Optional:
 - `GROUPME_WEBHOOK_SECRET` - callback bearer token in the callback URL
 - `REQUIRE_REGISTERED_GROUPS` - reject unknown GroupMe group IDs (default: true)
 - `LLM_PROVIDER` - `google` or `openai_compatible`
-- `LLM_MODEL` - pinned model name (default: `gemini-3.6-flash`)
+- `LLM_MODEL` - pinned model name (default: `gemini-4-hydrogen`)
 - `LLM_BASE_URL` - required API prefix for an OpenAI-compatible/self-hosted endpoint
 - `LLM_SUPPORTS_IMAGES`, `LLM_SUPPORTS_VIDEO`, `LLM_SUPPORTS_TOOLS` - endpoint capabilities
 - `ENABLE_IMAGE_ANALYSIS` - Enable/disable image analysis (default: true)

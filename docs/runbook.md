@@ -234,11 +234,12 @@ status, so checks never wake the database:
 
 ## Spend
 
-At about 350 Beerius messages a month (late 2026), list prices come to roughly:
+At about 450 Beerius messages a month (December 2026) on `gemini-4-hydrogen`, list prices come to
+roughly:
 
 | Item | Monthly | Notes |
 |---|---|---|
-| Gemini, Beerius | about $3 (about $6 from 2027-01-01) | About 9K input and 600 output tokens per message. The system prompt and tool definitions are about 4.2K tokens per model round, and most messages take two rounds. Thinking is billed as output |
+| Gemini, Beerius | about $7.50 to $8 | About 10K input and 650 output tokens per message, over two model rounds. The system prompt and tool definitions (about 4.2K tokens a round) are cached implicitly at $0.075 per million instead of $1.50. Thinking is billed as output |
 | Gemini, beerdev answers | about $0.03 per question | 34K-token context: docs plus the behavior files |
 | Gemini, build e2e tests | about $0.10 to $0.30 per build | Shown at the end of each live test run |
 | Fly | $3.69, plus about $0.15 | shared-cpu-1x, 256MB plus 256MB swap, always on in `iad`, plus a stopped standby's disk. IPs are free |
@@ -255,14 +256,18 @@ At about 350 Beerius messages a month (late 2026), list prices come to roughly:
   chat and beerdev answers from the same report.
 - **Budget:** set `MODEL_BUDGET_USD` (Fly secret, default `5`). Ops checks once a day. It files one
   `inbox` issue a month when spend passes the budget, or when the projection does after the 7th.
-- **Prices:** `PRICES` in `src/beerbot/usage.py` holds list prices; update it when Google changes
-  them. `gemini-3.6-flash` doubles on 2027-01-01. For the actual bill, open AI Studio → Spend for
-  the project that owns the app's key (`play`).
-- **Cheaper:** the model is the biggest lever. `gemini-3.1-flash-lite` costs $0.25 per million
-  input tokens and $1.50 per million output, against $0.75 and $3.75. Check a model with the live
-  suite before switching:
-  `BEERBOT_LIVE_LLM=1 LLM_MODEL=<model> uv run pytest tests/test_live_chat.py`.
-  Then run `fly secrets set LLM_MODEL=<model>`.
+- **Prices:** `PRICES` in `src/beerbot/usage.py` holds list prices from Google's pricing page
+  (https://aistudio.google.com/docs/pricing); update it when Google changes them. The previous
+  model, `gemini-3.6-flash`, and `gemini-3.8-flash` double on 2027-01-01, which is why we moved to
+  `gemini-4-hydrogen` (same price from then, newer, implicit caching). For the actual bill, open AI
+  Studio → Spend for the project that owns the app's key (`play`).
+- **Choosing a model:** check one with the live suite before switching:
+  `BEERBOT_LIVE_LLM=1 LLM_MODEL=<model> uv run pytest tests/test_live_chat.py`. In December 2026
+  all of `gemini-4-hydrogen`, `gemini-4-helium` (fastest, but it returned "high demand" 503s that
+  day), and `gemini-3.8-flash` (slowest) passed 14/14. `gemini-3.5-flash-lite` passed the
+  behaviors at about $1 a month instead of $8, but it doesn't think. Switch by changing
+  `llm_model`'s default in `src/beerbot/config.py` (or `fly secrets set LLM_MODEL=<model>` to try
+  one without a deploy).
 
 ## Troubleshooting
 
